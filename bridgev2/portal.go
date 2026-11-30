@@ -176,6 +176,9 @@ func (br *Bridge) loadPortal(ctx context.Context, dbPortal *database.Portal, que
 		}
 	}
 	portal.updateLogger()
+	if cfg := br.Network.GetCapabilities().OutgoingMessageTimeouts; cfg != nil {
+		go portal.pendingMessageTimeoutLoop(portal.Log.WithContext(portal.backgroundCtx), cfg)
+	}
 	if br.Config.PortalEventBuffer != 0 {
 		portal.events = make(chan portalEvent, br.Config.PortalEventBuffer)
 		go portal.eventLoop()
@@ -401,11 +404,6 @@ func (portal *Portal) queueEvent(ctx context.Context, evt portalEvent) EventHand
 }
 
 func (portal *Portal) eventLoop() {
-	if cfg := portal.Bridge.Network.GetCapabilities().OutgoingMessageTimeouts; cfg != nil {
-		ctx, cancel := context.WithCancel(portal.Log.WithContext(portal.backgroundCtx))
-		go portal.pendingMessageTimeoutLoop(ctx, cfg)
-		defer cancel()
-	}
 	for i := 0; ; i++ {
 		select {
 		case rawEvt := <-portal.events:
@@ -903,7 +901,7 @@ func (portal *Portal) handleMatrixEvent(ctx context.Context, sender *User, evt *
 	// Copy logger because many of the handlers will use UpdateContext
 	ctx = log.With().Str("login_id", string(login.ID)).Logger().WithContext(ctx)
 
-	if origSender == nil && portal.Bridge.Network.GetCapabilities().ImplicitReadReceipts && !evt.Type.IsAccountData() {
+	if origSender == nil && portal.Bridge.Network.GetCapabilities().ImplicitReadReceipts && !evt.Type.IsAccountData() && evt.Type != event.StateMember {
 		rrLog := log.With().Str("subaction", "implicit read receipt").Logger()
 		rrCtx := rrLog.WithContext(ctx)
 		rrLog.Debug().Msg("Sending implicit read receipt for event")
@@ -1450,9 +1448,11 @@ func (portal *Portal) handleMatrixMessage(ctx context.Context, sender *UserLogin
 	}
 	message := wrappedMsgEvt.fillDBMessage(resp.DB)
 	if resp.Pending {
+		portal.outgoingMessagesLock.Lock()
 		for _, save := range wrappedMsgEvt.pendingSaves {
 			save.ackedAt = time.Now()
 		}
+		portal.outgoingMessagesLock.Unlock()
 	} else {
 		if resp.DB == nil {
 			log.Error().Msg("Network connector didn't return a message to save")
@@ -3057,6 +3057,32 @@ func (portal *Portal) applyRelationMeta(ctx context.Context, content *event.Mess
 	}
 }
 
+func (portal *Portal) sendRemoteEventToMatrix(
+	ctx context.Context,
+	source *UserLogin,
+	intent MatrixAPI,
+	eventType event.Type,
+	content *event.Content,
+	extra *MatrixSendExtra,
+) (*mautrix.RespSendEvent, error) {
+	retryContent := *content
+	resp, err := intent.SendMessage(ctx, portal.MXID, eventType, content, extra)
+	if err == nil || source == nil {
+		return resp, err
+	}
+	handler, ok := source.Client.(MatrixSendErrorHandlingNetworkAPI)
+	if !ok || !handler.HandleMatrixSendError(ctx, &MatrixSendError{
+		Portal:    portal,
+		Intent:    intent,
+		EventType: eventType,
+		Err:       err,
+	}) {
+		return resp, err
+	}
+	zerolog.Ctx(ctx).Debug().AnErr("original_error", err).Msg("Retrying Matrix send after network connector handled error")
+	return intent.SendMessage(ctx, portal.MXID, eventType, &retryContent, extra)
+}
+
 func (portal *Portal) sendConvertedMessage(
 	ctx context.Context,
 	source *UserLogin,
@@ -3106,7 +3132,7 @@ func (portal *Portal) sendConvertedMessage(
 				Str("part_id", string(part.ID)).
 				Msg("Not bridging message part with DontBridge flag to Matrix")
 		} else {
-			resp, err := intent.SendMessage(ctx, portal.MXID, part.Type, &event.Content{
+			resp, err := portal.sendRemoteEventToMatrix(ctx, source, intent, part.Type, &event.Content{
 				Parsed: part.Content,
 				Raw:    part.Extra,
 			}, &MatrixSendExtra{
@@ -5115,7 +5141,7 @@ func (portal *Portal) syncParticipants(
 				currentMember.Membership = event.MembershipLeave
 			}
 		}
-		if content.Membership == event.MembershipJoin && intent != nil && intent.GetMXID() == extraUserID {
+		if (content.Membership == event.MembershipJoin || content.Membership == event.MembershipKnock) && intent != nil && intent.GetMXID() == extraUserID {
 			_, err = intent.SendState(ctx, portal.MXID, event.StateMember, extraUserID.String(), wrappedContent, ts)
 		} else {
 			_, err = portal.sendStateWithIntentOrBot(ctx, thisEvtSender, event.StateMember, extraUserID.String(), wrappedContent, ts)
