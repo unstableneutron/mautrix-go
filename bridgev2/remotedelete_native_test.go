@@ -564,7 +564,7 @@ func TestRemoteEventCompletion(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var done []EventHandlingResult
-			portal.handleSingleEvent(ctx, &portalRemoteEvent{evt: tc.evt, evtType: RemoteEventMessageRemove}, func(res EventHandlingResult) {
+			portal.handleSingleEvent(ctx, &portalRemoteEvent{evt: tc.evt, evtType: RemoteEventMessageRemove, source: &UserLogin{}}, func(res EventHandlingResult) {
 				done = append(done, res)
 			})
 			if len(done) != 1 {

@@ -8,12 +8,14 @@ package matrix
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -24,6 +26,7 @@ import (
 
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/status"
 	"maunium.net/go/mautrix/id"
 )
@@ -38,19 +41,30 @@ type stepManager struct {
 
 	reqCounter int
 
-	pendingHTTP chan *bridgev2.LoginClientHTTPResponse
-	stepCancel  context.CancelCauseFunc
-	stepResult  *stepExecutionResult
-	cancelling  bool
+	pendingHTTP   chan *bridgev2.LoginClientHTTPResponse
+	cancelledHTTP string
+	stepCancel    context.CancelCauseFunc
+	stepResult    *stepExecutionResult
+	cancelling    bool
 }
 
 type stepExecutionResult struct {
-	err error
+	step *bridgev2.LoginStep
+	err  error
 }
 
 func (sm *stepManager) GetNext() (*bridgev2.LoginStep, error) {
 	sm.lock.Lock()
 	defer sm.lock.Unlock()
+	return sm.next, sm.err
+}
+
+func (sm *stepManager) getStepResult(stepResult *stepExecutionResult) (*bridgev2.LoginStep, error) {
+	sm.lock.Lock()
+	defer sm.lock.Unlock()
+	if stepResult != nil && stepResult.err != nil {
+		return nil, stepResult.err
+	}
 	return sm.next, sm.err
 }
 
@@ -73,6 +87,10 @@ type ProvLogin struct {
 	step     *stepManager
 	Override *bridgev2.UserLogin
 
+	challengeFor networkid.UserLoginID
+
+	ClientCapabilities bridgev2.ClientCapabilities
+
 	HTTPLock            sync.Mutex
 	fingerprint         string
 	streamsLock         sync.Mutex
@@ -84,15 +102,55 @@ type ProvLogin struct {
 	CancelCtx context.CancelFunc
 }
 
+const (
+	completedLoginGeneration     = 10 * time.Minute
+	completedLoginGenerationSize = 128
+)
+
+const loginTimeout = 30 * time.Minute
+
 var ErrNilStep = errors.New("bridge returned nil step with no error")
-var ErrTooManyLogins = bridgev2.RespError{ErrCode: "FI.MAU.BRIDGE.TOO_MANY_LOGINS", Err: "Maximum number of logins exceeded", StatusCode: http.StatusForbidden}
-var ErrLoginCancelled = bridgev2.RespError{ErrCode: "FI.MAU.BRIDGE.LOGIN_CANCELLED", Err: "Login process was cancelled", StatusCode: http.StatusGone}
-var ErrLoginTimedOut = bridgev2.RespError{ErrCode: "FI.MAU.BRIDGE.LOGIN_TIMED_OUT", Err: "Login process timed out", StatusCode: http.StatusGone}
+var ErrTooManyLogins = bridgev2.RespError{ErrCode: "FI.MAU.BRIDGE.TOO_MANY_LOGINS", Err: "Maximum number of logins exceeded", StatusCode: http.StatusForbidden, LoginErrorKind: mautrix.LoginErrorKindUserAccount}
+
+// Deprecated: kept for backward compatibility, use bridgev2.ErrLoginCancelled.
+var ErrLoginCancelled = bridgev2.ErrLoginCancelled
+
+// Deprecated: kept for backward compatibility, use bridgev2.ErrLoginTimedOut.
+var ErrLoginTimedOut = bridgev2.ErrLoginTimedOut
+
+var ErrLoginLost = bridgev2.RespError{ErrCode: "FI.MAU.BRIDGE.LOGIN_LOST", Err: "Login process may have been lost because the bridge restarted", StatusCode: http.StatusGone, LoginErrorKind: mautrix.LoginErrorKindInternal}
+var ErrNoPendingChallenge = bridgev2.RespError{ErrCode: "FI.MAU.BRIDGE.NO_PENDING_CHALLENGE", Err: "No pending challenge to resolve", StatusCode: http.StatusNotFound, LoginErrorKind: mautrix.LoginErrorKindAbandoned}
 var ErrLoginAlreadyFinished = bridgev2.RespError{ErrCode: "FI.MAU.BRIDGE.LOGIN_ALREADY_FINISHED", Err: "Login process was already finished", StatusCode: http.StatusGone}
+
+func (prov *ProvisioningAPI) readClientCapabilities(w http.ResponseWriter, r *http.Request) (bridgev2.ClientCapabilities, bool) {
+	var req ReqLoginStart
+	if err := json.UnmarshalRead(r.Body, &req); err != nil && r.Header.Get("Content-Type") == "application/json" && r.ContentLength != 0 {
+		zerolog.Ctx(r.Context()).Err(err).Msg("Failed to decode request body")
+		mautrix.MNotJSON.WithMessage("Failed to decode request body").Write(w)
+		return nil, false
+	}
+	clientCaps := req.ClientCapabilities
+	if r.URL.Query().Get("client_http") == "1" && !slices.Contains(clientCaps, bridgev2.ClientCapabilityHTTP) {
+		clientCaps = append(clientCaps, bridgev2.ClientCapabilityHTTP)
+	}
+	if r.URL.Query().Get("client_websocket") == "2" && !slices.Contains(clientCaps, bridgev2.ClientCapabilityWebSocket) {
+		clientCaps = append(clientCaps, bridgev2.ClientCapabilityWebSocket)
+	}
+	if prov.br.Websocket {
+		clientCaps = slices.DeleteFunc(clientCaps, func(capability bridgev2.ClientCapability) bool {
+			return capability == bridgev2.ClientCapabilityWebSocket
+		})
+	}
+	return clientCaps, true
+}
 
 func (prov *ProvisioningAPI) PostLoginStart(w http.ResponseWriter, r *http.Request) {
 	overrideLogin, failed := prov.GetExplicitLoginForRequest(w, r)
 	if failed {
+		return
+	}
+	clientCaps, ok := prov.readClientCapabilities(w, r)
+	if !ok {
 		return
 	}
 	user := prov.GetUser(r)
@@ -103,89 +161,223 @@ func (prov *ProvisioningAPI) PostLoginStart(w http.ResponseWriter, r *http.Reque
 	login, err := prov.net.CreateLogin(r.Context(), user, r.PathValue("flowID"))
 	if err != nil {
 		zerolog.Ctx(r.Context()).Err(err).Msg("Failed to create login process")
-		RespondWithError(w, err, "Internal error creating login process")
+		respondWithLoginError(w, err, "Internal error creating login process")
 		return
 	}
+	provLogin := newProvLogin(prov, user, login, clientCaps, overrideLogin, "")
+	prov.loginsLock.Lock()
+	prov.logins[provLogin.ID] = provLogin
+	prov.loginsLock.Unlock()
+	prov.startLogin(w, r, provLogin)
+}
+
+func (prov *ProvisioningAPI) PostLoginChallenge(w http.ResponseWriter, r *http.Request) {
+	userLogin, failed := prov.GetExplicitLoginForRequest(w, r)
+	if failed {
+		return
+	} else if userLogin == nil {
+		ErrNotLoggedIn.Write(w)
+		return
+	}
+	clientCaps, ok := prov.readClientCapabilities(w, r)
+	if !ok {
+		return
+	}
+	challengeable, ok := userLogin.Client.(bridgev2.ChallengeProvidingNetworkAPI)
+	if !ok {
+		ErrNoPendingChallenge.Write(w)
+		return
+	}
+	process, err := challengeable.Challenge(r.Context())
+	if err != nil {
+		zerolog.Ctx(r.Context()).Err(err).Msg("Failed to create challenge process")
+		respondWithLoginError(w, err, "Internal error creating challenge process")
+		return
+	} else if process == nil {
+		ErrNoPendingChallenge.Write(w)
+		return
+	}
+	provLogin := newProvLogin(prov, prov.GetUser(r), process, clientCaps, nil, userLogin.ID)
+	prov.loginsLock.Lock()
+	existing := prov.findChallengeLoginLocked(userLogin.ID, clientCaps)
+	if existing == nil {
+		prov.logins[provLogin.ID] = provLogin
+	}
+	prov.loginsLock.Unlock()
+	if existing != nil {
+		process.Cancel()
+		provLogin.CancelCtx()
+		prov.respondWithExistingChallenge(w, r, existing)
+		return
+	}
+	prov.startLogin(w, r, provLogin)
+}
+
+func (prov *ProvisioningAPI) findChallengeLoginLocked(loginID networkid.UserLoginID, clientCaps bridgev2.ClientCapabilities) *ProvLogin {
+	for _, login := range prov.logins {
+		if login.challengeFor == loginID && login.Ctx.Err() == nil && !slices.ContainsFunc(login.ClientCapabilities, func(capability bridgev2.ClientCapability) bool {
+			return !clientCaps.Has(capability)
+		}) {
+			return login
+		}
+	}
+	return nil
+}
+
+func (prov *ProvisioningAPI) respondWithExistingChallenge(w http.ResponseWriter, r *http.Request, login *ProvLogin) {
+	var wait chan struct{}
+	login.step.WithNonErroringLock(func(sm *stepManager) {
+		if sm.next == nil && sm.err == nil {
+			wait = sm.wait
+		}
+	})
+	if wait != nil {
+		select {
+		case <-wait:
+		case <-r.Context().Done():
+			return
+		}
+	}
+	nextStep, err := login.step.GetNext()
+	if err != nil {
+		respondWithLoginError(w, err, "Internal error in challenge process")
+		return
+	}
+	zerolog.Ctx(r.Context()).Info().
+		Str("login_id", login.ID).
+		Str("challenge_for", string(login.challengeFor)).
+		Msg("Returning existing challenge process")
+	writeLoginStep(w, r, login.ID, nextStep)
+}
+
+func newProvLogin(
+	prov *ProvisioningAPI,
+	user *bridgev2.User,
+	process bridgev2.LoginProcess,
+	clientCaps bridgev2.ClientCapabilities,
+	override *bridgev2.UserLogin,
+	challengeFor networkid.UserLoginID,
+) *ProvLogin {
 	loginID := xid.New().String()
-	ctx, cancel := context.WithTimeout(prov.br.Bridge.BackgroundCtx, 30*time.Minute)
+	ctx, cancel := context.WithTimeout(prov.br.Bridge.BackgroundCtx, loginTimeout)
 	ctx = user.Log.With().
 		Str("login_id", loginID).
 		Logger().WithContext(ctx)
-	ch := make(chan struct{})
-	provLogin := &ProvLogin{
-		ID:        loginID,
-		UserMXID:  user.MXID,
-		Process:   login,
-		Override:  overrideLogin,
-		Ctx:       ctx,
-		CancelCtx: cancel,
+	return &ProvLogin{
+		ID:                 loginID,
+		UserMXID:           user.MXID,
+		Process:            process,
+		Override:           override,
+		ClientCapabilities: clientCaps,
+		Ctx:                ctx,
+		CancelCtx:          cancel,
 
+		challengeFor: challengeFor,
 		// The HTTP over websocket proxy only allows JSON bodies, so the custom gzip format can't be used.
 		acceptsGzipResponse: !prov.br.Websocket,
 		step: &stepManager{
 			started: true,
-			wait:    ch,
+			wait:    make(chan struct{}),
 		},
 	}
+}
+
+func (prov *ProvisioningAPI) startLogin(w http.ResponseWriter, r *http.Request, provLogin *ProvLogin) {
+	loginID := provLogin.ID
+	clientCaps := provLogin.ClientCapabilities
+	ch := provLogin.step.wait
 	go prov.handleLoginTimeout(provLogin)
-	prov.loginsLock.Lock()
-	prov.logins[loginID] = provLogin
-	prov.loginsLock.Unlock()
 	zerolog.Ctx(r.Context()).Info().
 		Str("login_id", loginID).
+		Str("challenge_for", string(provLogin.challengeFor)).
+		Any("client_capabilities", clientCaps).
 		Msg("Created login process, now starting")
 
 	var rt bridgev2.FingerprintingRoundTripper
 	var wsrt bridgev2.FingerprintingRoundTripper
-	if r.URL.Query().Get("client_http") == "1" {
+	if clientCaps.Has(bridgev2.ClientCapabilityHTTP) {
 		rt = provLogin
 	}
-	if r.URL.Query().Get("client_websocket") == "2" && !prov.br.Websocket {
+	if clientCaps.Has(bridgev2.ClientCapabilityWebSocket) {
 		provLogin.websocketEnabled = true
 		wsrt = provLogin
 	}
 	go prov.executeStep(provLogin, provLogin.Ctx, "start", nil, nil, &bridgev2.LoginStartParams{
-		Override:      overrideLogin,
-		HTTP:          rt,
-		WebSocketHTTP: wsrt,
+		Override:           provLogin.Override,
+		HTTP:               rt,
+		WebSocketHTTP:      wsrt,
+		ClientCapabilities: clientCaps,
 	}, nil)
 	select {
 	case <-ch:
 	case <-r.Context().Done():
-		prov.deleteLogin(provLogin, true, ErrLoginCancelled)
+		prov.deleteLogin(provLogin, nil, true, bridgev2.ErrLoginCancelled)
 		return
 	}
 	firstStep, err := provLogin.step.GetNext()
 	if err != nil {
 		zerolog.Ctx(r.Context()).Err(err).Msg("Failed to start login")
-		RespondWithError(w, err, "Internal error starting login")
+		respondWithLoginError(w, err, "Internal error starting login")
 		return
 	}
 	zerolog.Ctx(r.Context()).Info().
 		Str("login_id", loginID).
 		Object("first_step", firstStep).
 		Msg("Started login process")
-	exhttp.WriteJSONResponse(w, http.StatusOK, &RespSubmitLogin{LoginID: loginID, LoginStep: firstStep})
+	writeLoginStep(w, r, loginID, firstStep)
+}
+
+func (prov *ProvisioningAPI) getLogin(w http.ResponseWriter, r *http.Request, allowCompleted bool) *ProvLogin {
+	loginID := r.PathValue("loginProcessID")
+	prov.loginsLock.RLock()
+	login := prov.logins[loginID]
+	completedLogin := prov.completedLogins[loginID]
+	if completedLogin == nil {
+		completedLogin = prov.prevCompletedLogins[loginID]
+	}
+	prov.loginsLock.RUnlock()
+	if login != nil && login.UserMXID == prov.GetUser(r).MXID {
+		return login
+	} else if allowCompleted && login == nil && completedLogin != nil && completedLogin.userID == prov.GetUser(r).MXID {
+		if completedLogin.err != nil {
+			respondWithLoginError(w, completedLogin.err, "Internal error in login step")
+			return nil
+		}
+		writeLoginStep(w, r, loginID, &bridgev2.LoginStep{
+			Type:         bridgev2.LoginStepTypeComplete,
+			StepID:       "fi.mau.bridgev2.already_completed",
+			Instructions: completedLogin.instructions,
+			CompleteParams: &bridgev2.LoginCompleteParams{
+				UserLoginID: completedLogin.userLoginID,
+			},
+		})
+		return nil
+	}
+	// Logins time out after 30 minutes, so an ID from before the restart but newer than that was still running.
+	if parsedID, err := xid.FromString(loginID); login == nil && err == nil &&
+		parsedID.Time().Before(prov.startedAt) && parsedID.Time().After(prov.startedAt.Add(-loginTimeout)) {
+		zerolog.Ctx(r.Context()).Warn().Str("login_id", loginID).Msg("Login was started before the bridge restarted")
+		ErrLoginLost.Write(w)
+		return nil
+	}
+	zerolog.Ctx(r.Context()).Warn().Str("login_id", loginID).Msg("Login not found")
+	mautrix.MNotFound.WithMessage("Login not found").WithLoginErrorKind(mautrix.LoginErrorKindAbandoned).Write(w)
+	return nil
 }
 
 func (prov *ProvisioningAPI) PostLoginStep(w http.ResponseWriter, r *http.Request) {
-	loginID := r.PathValue("loginProcessID")
-	prov.loginsLock.RLock()
-	login, ok := prov.logins[loginID]
-	prov.loginsLock.RUnlock()
-	if !ok || login.UserMXID != prov.GetUser(r).MXID {
-		zerolog.Ctx(r.Context()).Warn().Str("login_id", loginID).Msg("Login not found")
-		mautrix.MNotFound.WithMessage("Login not found").Write(w)
+	login := prov.getLogin(w, r, true)
+	if login == nil {
 		return
 	}
 	txnID := r.URL.Query().Get("txn_id")
 	stepID := r.PathValue("stepID")
 	stepType := bridgev2.LoginStepType(r.PathValue("stepType"))
 	var params map[string]string
-	var rawParams json.RawMessage
+	var rawParams jsontext.Value
 	switch stepType {
 	case bridgev2.LoginStepTypeUserInput, bridgev2.LoginStepTypeCookies:
-		err := json.NewDecoder(r.Body).Decode(&params)
+		err := json.UnmarshalRead(r.Body, &params)
 		if err != nil {
 			zerolog.Ctx(r.Context()).Err(err).Msg("Failed to decode request body")
 			mautrix.MNotJSON.WithMessage("Failed to decode request body").Write(w)
@@ -198,7 +390,7 @@ func (prov *ProvisioningAPI) PostLoginStep(w http.ResponseWriter, r *http.Reques
 			zerolog.Ctx(r.Context()).Err(err).Msg("Failed to read request body")
 			mautrix.MNotJSON.WithMessage("Failed to read request body").Write(w)
 			return
-		} else if !json.Valid(rawParams) {
+		} else if !jsontext.Value(rawParams).IsValid() {
 			mautrix.MNotJSON.WithMessage("Request body is not valid JSON").Write(w)
 			return
 		}
@@ -214,41 +406,32 @@ func (prov *ProvisioningAPI) PostLoginStep(w http.ResponseWriter, r *http.Reques
 	resp, err := prov.doLoginStep(r.Context(), login, stepType, stepID, txnID, params, rawParams)
 	if err != nil {
 		zerolog.Ctx(r.Context()).Err(err).Msg("Failed to complete login step")
-		RespondWithError(w, err, "Internal error in login step")
+		respondWithLoginError(w, err, "Internal error in login step")
 	} else {
-		exhttp.WriteJSONResponse(w, http.StatusOK, &RespSubmitLogin{LoginID: login.ID, LoginStep: resp})
+		writeLoginStep(w, r, login.ID, resp)
 	}
 }
 
 func (prov *ProvisioningAPI) PostLoginCancel(w http.ResponseWriter, r *http.Request) {
-	loginID := r.PathValue("loginProcessID")
-	prov.loginsLock.RLock()
-	login, ok := prov.logins[loginID]
-	prov.loginsLock.RUnlock()
-	if !ok || login.UserMXID != prov.GetUser(r).MXID {
-		zerolog.Ctx(r.Context()).Warn().Str("login_id", loginID).Msg("Login not found")
-		mautrix.MNotFound.WithMessage("Login not found").Write(w)
+	login := prov.getLogin(w, r, false)
+	if login == nil {
 		return
 	}
-	prov.deleteLogin(login, true, ErrLoginCancelled)
+	prov.deleteLogin(login, nil, true, bridgev2.ErrLoginCancelled)
 	exhttp.WriteEmptyJSONResponse(w, http.StatusOK)
 }
 
 func (prov *ProvisioningAPI) PostLoginStepCancel(w http.ResponseWriter, r *http.Request) {
-	loginID := r.PathValue("loginProcessID")
-	prov.loginsLock.RLock()
-	login, ok := prov.logins[loginID]
-	prov.loginsLock.RUnlock()
-	if !ok || login.UserMXID != prov.GetUser(r).MXID {
-		mautrix.MNotFound.WithMessage("Login not found").Write(w)
+	login := prov.getLogin(w, r, false)
+	if login == nil {
 		return
 	}
 	nextStep, err := prov.cancelLoginStep(r.Context(), login, r.PathValue("stepID"), r.URL.Query().Get("txn_id"))
 	if err != nil {
 		zerolog.Ctx(r.Context()).Err(err).Msg("Failed to cancel login step")
-		RespondWithError(w, err, "Internal error cancelling login step")
+		respondWithLoginError(w, err, "Internal error cancelling login step")
 	} else {
-		exhttp.WriteJSONResponse(w, http.StatusOK, &RespSubmitLogin{LoginID: login.ID, LoginStep: nextStep})
+		writeLoginStep(w, r, login.ID, nextStep)
 	}
 }
 
@@ -270,9 +453,17 @@ func (prov *ProvisioningAPI) cancelLoginStep(
 			return sm.err
 		}
 		currentStep = sm.next
-		if sm.prev != nil && expectedTxnID != "" && sm.prev.TxnID == expectedTxnID {
+		if currentStep.Type == bridgev2.LoginStepTypeClientHTTP {
+			if (sm.stepCancel != nil || sm.cancelling) && sm.stepResult != nil &&
+				sm.stepResult.step != nil && sm.stepResult.step.StepID == expectedID {
+				currentStep = sm.stepResult.step
+			} else {
+				return mautrix.MBadState.WithMessage("Step ID does not match")
+			}
+		} else if sm.prev != nil && expectedTxnID != "" && sm.prev.TxnID == expectedTxnID {
 			return errReturnCurrentStep
-		} else if currentStep.StepID != expectedID {
+		}
+		if currentStep.StepID != expectedID {
 			return mautrix.MBadState.WithMessage("Step ID does not match")
 		} else if expectedTxnID != "" && currentStep.TxnID != expectedTxnID {
 			return mautrix.MBadState.WithMessage("Transaction ID does not match")
@@ -295,11 +486,24 @@ func (prov *ProvisioningAPI) cancelLoginStep(
 		}
 
 		if sm.cancelling {
+			if sm.next.Type == bridgev2.LoginStepTypeClientHTTP && sm.pendingHTTP != nil {
+				currentStep = sm.next
+				return errReturnCurrentStep
+			}
 			stepWaitChan = sm.wait
 			stepResult = sm.stepResult
 			return nil
 		} else if currentStep.Type == bridgev2.LoginStepTypeDisplayAndWait && sm.started && sm.stepCancel != nil {
 			sm.stepCancel(bridgev2.ErrLoginStepCancelled)
+			if sm.next != currentStep {
+				sm.cancelledHTTP = sm.next.StepID
+				sm.pendingHTTP = nil
+				sm.prev = nil
+				sm.next = currentStep
+				if sm.wait == nil {
+					sm.wait = make(chan struct{})
+				}
+			}
 			stepWaitChan = sm.wait
 			stepResult = sm.stepResult
 		} else if sm.started {
@@ -315,8 +519,8 @@ func (prov *ProvisioningAPI) cancelLoginStep(
 	if stepWaitChan != nil {
 		select {
 		case <-stepWaitChan:
-			if stepResult != nil && stepResult.err != nil && !errors.Is(stepResult.err, bridgev2.ErrLoginStepCancelled) {
-				return nil, stepResult.err
+			if _, stepErr := login.step.getStepResult(stepResult); stepErr != nil && !errors.Is(stepErr, bridgev2.ErrLoginStepCancelled) {
+				return nil, stepErr
 			}
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -336,7 +540,7 @@ func (prov *ProvisioningAPI) cancelLoginStep(
 		sm.started = true
 		sm.cancelling = true
 		sm.wait = make(chan struct{})
-		sm.stepResult = &stepExecutionResult{}
+		sm.stepResult = &stepExecutionResult{step: currentStep}
 		stepWaitChan = sm.wait
 		stepResult = sm.stepResult
 		go prov.executeStep(login, login.Ctx, "cancel_step", nil, nil, nil, stepResult)
@@ -349,10 +553,7 @@ func (prov *ProvisioningAPI) cancelLoginStep(
 	}
 	select {
 	case <-stepWaitChan:
-		if stepResult.err != nil {
-			return nil, stepResult.err
-		}
-		return login.step.GetNext()
+		return login.step.getStepResult(stepResult)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -365,19 +566,19 @@ func (prov *ProvisioningAPI) doLoginStep(
 	expectedID string,
 	expectedTxnID string,
 	params map[string]string,
-	rawParams json.RawMessage,
+	rawParams jsontext.Value,
 ) (*bridgev2.LoginStep, error) {
 	log := zerolog.Ctx(ctx).With().Str("login_id", login.ID).Logger()
 	if login.Ctx.Err() != nil {
-		prov.deleteLogin(login, true, nil)
+		prov.deleteLogin(login, nil, true, nil)
 		if nextStep, err := login.step.GetNext(); nextStep != nil && nextStep.Type == bridgev2.LoginStepTypeComplete {
 			return nextStep, nil
 		} else if err != nil {
 			return nil, err
 		} else if errors.Is(login.Ctx.Err(), context.DeadlineExceeded) {
-			return nil, ErrLoginTimedOut
+			return nil, bridgev2.ErrLoginTimedOut
 		}
-		return nil, ErrLoginCancelled
+		return nil, bridgev2.ErrLoginCancelled
 	}
 
 	var currentStep *bridgev2.LoginStep
@@ -388,7 +589,30 @@ func (prov *ProvisioningAPI) doLoginStep(
 			return sm.err
 		}
 		currentStep = sm.next
-		if sm.prev != nil && ((sm.started && sm.prev.StepID == expectedID) ||
+		if currentStep.Type == bridgev2.LoginStepTypeClientHTTP {
+			if sm.started && sm.stepResult != nil && sm.stepResult.step != nil &&
+				sm.stepResult.step.StepID == expectedID &&
+				sm.stepResult.step.Type == expectedType &&
+				(expectedTxnID == "" || sm.stepResult.step.TxnID == expectedTxnID) {
+				if sm.pendingHTTP != nil {
+					log.Debug().
+						Str("step_id", expectedID).
+						Object("next_step", currentStep).
+						Msg("Login step re-requested while awaiting client HTTP response, returning pending request")
+					return errReturnCurrentStep
+				}
+				if sm.wait != nil {
+					log.Debug().
+						Str("step_id", expectedID).
+						Msg("Login step re-requested while client HTTP step is running, waiting for next step")
+					stepWaitChan = sm.wait
+					stepResult = sm.stepResult
+					return nil
+				}
+			}
+			return mautrix.MBadState.WithMessage("Step ID does not match")
+		}
+		if sm.prev != nil && ((sm.started && sm.prev.StepID == expectedID && (expectedTxnID == "" || currentStep.TxnID != expectedTxnID)) ||
 			(expectedTxnID != "" && sm.prev.TxnID == expectedTxnID)) {
 			log.Debug().
 				Str("prev_step_id", sm.prev.StepID).
@@ -396,6 +620,22 @@ func (prov *ProvisioningAPI) doLoginStep(
 				Object("next_step", currentStep).
 				Msg("Login step requested previous ID, returning last response")
 			return errReturnCurrentStep
+		} else if currentStep.Type == bridgev2.LoginStepTypeClientHTTP && sm.started && sm.stepResult != nil &&
+			sm.stepResult.step != nil && sm.stepResult.step.StepID == expectedID && sm.stepResult.step.Type == expectedType &&
+			(expectedTxnID == "" || sm.stepResult.step.TxnID == expectedTxnID) {
+			if sm.pendingHTTP != nil {
+				log.Debug().
+					Str("executing_step_id", expectedID).
+					Object("next_step", currentStep).
+					Msg("Login step requested executing step ID, returning pending client HTTP request")
+				return errReturnCurrentStep
+			}
+			log.Debug().
+				Str("executing_step_id", expectedID).
+				Msg("Login step requested executing step ID, waiting for next step")
+			stepWaitChan = sm.wait
+			stepResult = sm.stepResult
+			return nil
 		}
 		if currentStep.StepID != expectedID {
 			return mautrix.MBadState.WithMessage("Step ID does not match")
@@ -415,7 +655,7 @@ func (prov *ProvisioningAPI) doLoginStep(
 				Msg("Submitting login step")
 			stepCtx, cancel := context.WithCancelCause(login.Ctx)
 			sm.stepCancel = cancel
-			sm.stepResult = &stepExecutionResult{}
+			sm.stepResult = &stepExecutionResult{step: currentStep}
 			go prov.executeStep(login, stepCtx, currentStep.Type, params, rawParams, nil, sm.stepResult)
 		} else {
 			log.Debug().
@@ -433,10 +673,7 @@ func (prov *ProvisioningAPI) doLoginStep(
 	}
 	select {
 	case <-stepWaitChan:
-		if stepResult != nil && stepResult.err != nil {
-			return nil, stepResult.err
-		}
-		nextStep, err := login.step.GetNext()
+		nextStep, err := login.step.getStepResult(stepResult)
 		log.Debug().
 			Object("next_step", nextStep).
 			AnErr("step_error", err).
@@ -452,7 +689,7 @@ func (prov *ProvisioningAPI) executeStep(
 	ctx context.Context,
 	currentStepType bridgev2.LoginStepType,
 	params map[string]string,
-	rawParams json.RawMessage,
+	rawParams jsontext.Value,
 	startParams *bridgev2.LoginStartParams,
 	stepResult *stepExecutionResult,
 ) {
@@ -524,23 +761,22 @@ func (prov *ProvisioningAPI) executeStep(
 		case bridgev2.LoginStepTypeUserInput, bridgev2.LoginStepTypeCookies, bridgev2.LoginStepTypeDisplayAndWait, bridgev2.LoginStepTypeComplete:
 			// ok
 		case bridgev2.LoginStepTypeWebAuthn:
-			if prov.br.Config.Provisioning.FailOnWebAuthn {
+			if err = login.ClientCapabilities.CheckLoginStep(nextStep); err != nil {
 				zerolog.Ctx(login.Ctx).Warn().Msg("Got WebAuthn step, failing login")
-				err = bridgev2.RespError{
-					ErrCode:    "COM.BEEPER.WEBAUTHN_UNSUPPORTED",
-					Err:        "Logging in with a passkey is not yet supported",
-					StatusCode: http.StatusBadRequest,
-				}
 			}
 		default:
 			err = fmt.Errorf("invalid response step type %q from login process", nextStep.Type)
 		}
 	}
+	if err == nil && nextStep == nil {
+		err = ErrNilStep
+	}
+	if err != nil && errors.Is(login.Ctx.Err(), context.DeadlineExceeded) {
+		zerolog.Ctx(ctx).Debug().Err(err).Msg("Login step failed after login timed out")
+		err = bridgev2.ErrLoginTimedOut
+	}
 	if err != nil {
-		prov.deleteLogin(login, true, err)
-		return
-	} else if nextStep == nil {
-		prov.deleteLogin(login, true, ErrNilStep)
+		prov.deleteLogin(login, &completedLoginData{userID: login.UserMXID, err: err}, true, err)
 		return
 	}
 	nextStep.TxnID = LoginStepTxnIDPrefix + xid.New().String()
@@ -575,7 +811,17 @@ func (prov *ProvisioningAPI) handleCompleteStep(login *ProvLogin, step *bridgev2
 		Str("user_login_id", string(step.CompleteParams.UserLoginID)).
 		Msg("Login completed successfully")
 	defer login.CancelCtx()
-	prov.deleteLogin(login, false, nil)
+	prov.deleteLogin(login, &completedLoginData{
+		userLoginID:  step.CompleteParams.UserLoginID,
+		userID:       login.UserMXID,
+		instructions: step.Instructions,
+	}, false, nil)
+	if login.challengeFor != "" && login.challengeFor != step.CompleteParams.UserLoginID {
+		zerolog.Ctx(ctx).Warn().
+			Str("challenge_for", string(login.challengeFor)).
+			Str("user_login_id", string(step.CompleteParams.UserLoginID)).
+			Msg("Challenge completed with a different login ID")
+	}
 	if login.Override == nil || login.Override.ID == step.CompleteParams.UserLoginID {
 		return
 	}
@@ -600,7 +846,7 @@ func (prov *ProvisioningAPI) handleLoginTimeout(login *ProvLogin) {
 	}
 }
 
-func (prov *ProvisioningAPI) deleteLogin(login *ProvLogin, cancel bool, err error) {
+func (prov *ProvisioningAPI) deleteLogin(login *ProvLogin, completed *completedLoginData, cancel bool, err error) {
 	if cancel {
 		login.Process.Cancel()
 		login.CancelCtx()
@@ -615,6 +861,14 @@ func (prov *ProvisioningAPI) deleteLogin(login *ProvLogin, cancel bool, err erro
 		})
 	}
 	prov.loginsLock.Lock()
+	if _, ok := prov.logins[login.ID]; ok && completed != nil {
+		if len(prov.completedLogins) >= completedLoginGenerationSize || time.Since(prov.completedLoginsRotatedAt) > completedLoginGeneration {
+			prov.prevCompletedLogins = prov.completedLogins
+			prov.completedLogins = make(map[string]*completedLoginData)
+			prov.completedLoginsRotatedAt = time.Now()
+		}
+		prov.completedLogins[login.ID] = completed
+	}
 	delete(prov.logins, login.ID)
 	prov.loginsLock.Unlock()
 }

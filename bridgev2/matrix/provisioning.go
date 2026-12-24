@@ -8,7 +8,7 @@ package matrix
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -26,6 +26,7 @@ import (
 	"go.mau.fi/util/exhttp"
 	"go.mau.fi/util/exstrings"
 	"go.mau.fi/util/jsontime"
+	"go.mau.fi/util/l10n"
 	"go.mau.fi/util/requestlog"
 
 	"maunium.net/go/mautrix"
@@ -45,6 +46,29 @@ type matrixAuthCacheEntry struct {
 	UserID  id.UserID
 }
 
+type viewingChatDevice struct {
+	portal   *bridgev2.Portal
+	openedAt time.Time
+	timer    *time.Timer
+}
+
+type viewingChat struct {
+	lock    sync.Mutex
+	removed bool
+	client  bridgev2.NetworkAPI
+	current *bridgev2.Portal
+	devices map[id.DeviceID]*viewingChatDevice
+}
+
+const viewingChatTimeout = 1 * time.Minute
+
+type completedLoginData struct {
+	userLoginID  networkid.UserLoginID
+	userID       id.UserID
+	instructions l10n.Message
+	err          error
+}
+
 type ProvisioningAPI struct {
 	Router *http.ServeMux
 
@@ -54,11 +78,19 @@ type ProvisioningAPI struct {
 
 	fedClient *federation.Client
 
-	logins     map[string]*ProvLogin
-	loginsLock sync.RWMutex
+	logins map[string]*ProvLogin
+	// Two generations, so each finished login is kept until two rotations have passed.
+	completedLogins          map[string]*completedLoginData
+	prevCompletedLogins      map[string]*completedLoginData
+	completedLoginsRotatedAt time.Time
+	startedAt                time.Time
+	loginsLock               sync.RWMutex
 
 	matrixAuthCache     map[string]matrixAuthCacheEntry
 	matrixAuthCacheLock sync.Mutex
+
+	viewingChats     map[networkid.UserLoginID]*viewingChat
+	viewingChatsLock sync.Mutex
 
 	// GetAuthFromRequest is a custom function for getting the auth token from
 	// the request if the Authorization header is not present.
@@ -115,7 +147,12 @@ func inputRequestIDMiddleware(header string) exhttp.Middleware {
 
 func (prov *ProvisioningAPI) Init() {
 	prov.matrixAuthCache = make(map[string]matrixAuthCacheEntry)
+	prov.viewingChats = make(map[networkid.UserLoginID]*viewingChat)
 	prov.logins = make(map[string]*ProvLogin)
+	prov.completedLogins = make(map[string]*completedLoginData)
+	prov.completedLoginsRotatedAt = time.Now()
+	// Login IDs are xids, which only have second precision.
+	prov.startedAt = time.Now().Truncate(time.Second)
 	prov.net = prov.br.Bridge.Network
 	prov.log = prov.br.Log.With().Str("component", "provisioning").Logger()
 	prov.fedClient = federation.NewClient("", nil, nil, exhttp.SensibleClientSettings.WithGlobalTimeout(20*time.Second))
@@ -124,6 +161,7 @@ func (prov *ProvisioningAPI) Init() {
 	prov.Router.HandleFunc("GET /v3/capabilities", prov.GetCapabilities)
 	prov.Router.HandleFunc("GET /v3/login/flows", prov.GetLoginFlows)
 	prov.Router.HandleFunc("POST /v3/login/start/{flowID}", prov.PostLoginStart)
+	prov.Router.HandleFunc("POST /v3/login/challenge", prov.PostLoginChallenge)
 	prov.Router.HandleFunc("POST /v3/login/step/{loginProcessID}/{stepID}/{stepType}", prov.PostLoginStep)
 	prov.Router.HandleFunc("POST /v3/login/step/{loginProcessID}/{stepID}/cancel", prov.PostLoginStepCancel)
 	prov.Router.HandleFunc("POST /v3/login/client_http/{loginProcessID}/{txnID}/{reqID}", prov.PostLoginClientHTTP)
@@ -138,6 +176,8 @@ func (prov *ProvisioningAPI) Init() {
 	prov.Router.HandleFunc("POST /v3/create_group/{type}", prov.PostCreateGroup)
 	prov.Router.HandleFunc("POST /v3/profile", prov.PostUpdateProfile)
 	prov.Router.HandleFunc("POST /v3/backfill/{roomID}", prov.PostPaginate)
+	prov.Router.HandleFunc("POST /v3/viewing_chat/{roomID}", prov.PostViewingChat)
+	prov.Router.HandleFunc("DELETE /v3/viewing_chat/{roomID}", prov.DeleteViewingChat)
 	prov.Router.HandleFunc("POST /v3/view_limited_media/{eventID}", prov.PostViewLimitedMedia)
 	prov.Router.HandleFunc("GET /v3/poll_results/{eventID}", prov.GetPollResults)
 	prov.Router.HandleFunc("GET /v3/image_pack/import", prov.ImportImagePack)
@@ -145,6 +185,14 @@ func (prov *ProvisioningAPI) Init() {
 	prov.Router.HandleFunc("GET /v3/image_pack/list", prov.ListImagePacks)
 	prov.Router.HandleFunc("POST /v3/resolve_media/{eventID}", prov.PostResolveMedia)
 	prov.Router.HandleFunc("DELETE /v3/direct_media_keys/{mediaID}", prov.DeleteDirectMediaKeys)
+	// These return login copy, which v4 encodes as l10n.Message objects, see provisioning_v3.go
+	prov.Router.HandleFunc("GET /v4/whoami", prov.GetWhoami)
+	prov.Router.HandleFunc("GET /v4/login/flows", prov.GetLoginFlows)
+	prov.Router.HandleFunc("POST /v4/login/start/{flowID}", prov.PostLoginStart)
+	prov.Router.HandleFunc("POST /v4/login/challenge", prov.PostLoginChallenge)
+	prov.Router.HandleFunc("POST /v4/login/step/{loginProcessID}/{stepID}/{stepType}", prov.PostLoginStep)
+	prov.Router.HandleFunc("POST /v4/login/step/{loginProcessID}/{stepID}/cancel", prov.PostLoginStepCancel)
+	prov.Router.HandleFunc("POST /v4/login/client_http/{loginProcessID}/{txnID}/{reqID}", prov.PostLoginClientHTTP)
 
 	if prov.br.Config.Provisioning.DebugEndpoints {
 		prov.log.Debug().Msg("Enabling debug API at /debug")
@@ -167,8 +215,8 @@ func (prov *ProvisioningAPI) Init() {
 	}
 
 	errorBodies := exhttp.ErrorBodies{
-		NotFound:         exerrors.Must(new(mautrix.MUnrecognized.WithMessage("Unrecognized endpoint")).MarshalJSON()),
-		MethodNotAllowed: exerrors.Must(new(mautrix.MUnrecognized.WithMessage("Invalid method for endpoint")).MarshalJSON()),
+		NotFound:         exerrors.Must(json.Marshal(new(mautrix.MUnrecognized.WithMessage("Unrecognized endpoint")))),
+		MethodNotAllowed: exerrors.Must(json.Marshal(new(mautrix.MUnrecognized.WithMessage("Invalid method for endpoint")))),
 	}
 	requestIDHeader := prov.br.Config.Provisioning.RequestIDHeader
 	if requestIDHeader == "" {
@@ -371,11 +419,19 @@ func (prov *ProvisioningAPI) GetWhoami(w http.ResponseWriter, r *http.Request) {
 			SpaceRoom: login.SpaceRoom,
 		}
 	}
-	exhttp.WriteJSONResponse(w, http.StatusOK, resp)
+	if isV3Request(r) {
+		exhttp.WriteJSONResponse(w, http.StatusOK, &v3RespWhoami{RespWhoami: resp, LoginFlows: toV3LoginFlows(resp.LoginFlows).Flows})
+	} else {
+		exhttp.WriteJSONResponse(w, http.StatusOK, resp)
+	}
 }
 
 type RespLoginFlows struct {
 	Flows []bridgev2.LoginFlow `json:"flows"`
+}
+
+type ReqLoginStart struct {
+	ClientCapabilities bridgev2.ClientCapabilities `json:"client_capabilities,omitempty"`
 }
 
 type RespSubmitLogin struct {
@@ -384,9 +440,7 @@ type RespSubmitLogin struct {
 }
 
 func (prov *ProvisioningAPI) GetLoginFlows(w http.ResponseWriter, r *http.Request) {
-	exhttp.WriteJSONResponse(w, http.StatusOK, &RespLoginFlows{
-		Flows: prov.net.GetLoginFlows(),
-	})
+	writeLoginFlows(w, r, prov.net.GetLoginFlows())
 }
 
 func (prov *ProvisioningAPI) GetCapabilities(w http.ResponseWriter, r *http.Request) {
@@ -465,12 +519,20 @@ type WritableError interface {
 }
 
 func RespondWithError(w http.ResponseWriter, err error, message string) {
+	respondWithError(w, err, message, "")
+}
+
+func respondWithLoginError(w http.ResponseWriter, err error, message string) {
+	respondWithError(w, err, message, mautrix.LoginErrorKindInternal)
+}
+
+func respondWithError(w http.ResponseWriter, err error, message string, fallbackKind mautrix.LoginErrorKind) {
 	if we, ok := errors.AsType[WritableError](err); ok {
 		we.Write(w)
 	} else if errors.Is(err, bridgev2.ErrNotLoggedIn) {
 		mautrix.MForbidden.WithMessage("Login is not logged in").Write(w)
 	} else {
-		mautrix.MUnknown.WithMessage(message).WithInternalError(err).Write(w)
+		mautrix.MUnknown.WithMessage(message).WithInternalError(err).WithLoginErrorKind(fallbackKind).Write(w)
 	}
 }
 
@@ -482,7 +544,7 @@ func (prov *ProvisioningAPI) PostViewLimitedMedia(w http.ResponseWriter, r *http
 	var request struct {
 		Limit *event.BeeperViewLimitedMedia `json:"com.beeper.view_limited"`
 	}
-	err := json.NewDecoder(r.Body).Decode(&request)
+	err := json.UnmarshalRead(r.Body, &request)
 	if err != nil {
 		zerolog.Ctx(r.Context()).Err(err).Msg("Failed to decode request body")
 		mautrix.MNotJSON.WithMessage("Failed to decode request body").Write(w)
@@ -546,7 +608,7 @@ type ReqSearchUsers struct {
 
 func (prov *ProvisioningAPI) PostSearchUsers(w http.ResponseWriter, r *http.Request) {
 	var req ReqSearchUsers
-	err := json.NewDecoder(r.Body).Decode(&req)
+	err := json.UnmarshalRead(r.Body, &req)
 	if err != nil {
 		zerolog.Ctx(r.Context()).Err(err).Msg("Failed to decode request body")
 		mautrix.MNotJSON.WithMessage("Failed to decode request body").Write(w)
@@ -574,7 +636,7 @@ func (prov *ProvisioningAPI) PostCreateDM(w http.ResponseWriter, r *http.Request
 
 func (prov *ProvisioningAPI) PostCreateGroup(w http.ResponseWriter, r *http.Request) {
 	var req bridgev2.GroupCreateParams
-	err := json.NewDecoder(r.Body).Decode(&req)
+	err := json.UnmarshalRead(r.Body, &req)
 	if err != nil {
 		zerolog.Ctx(r.Context()).Err(err).Msg("Failed to decode request body")
 		mautrix.MNotJSON.WithMessage("Failed to decode request body").Write(w)
@@ -602,7 +664,7 @@ func (prov *ProvisioningAPI) PostUpdateProfile(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var req bridgev2.ProfileUpdateParams
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.UnmarshalRead(r.Body, &req); err != nil {
 		mautrix.MNotJSON.WithMessage("Failed to decode request body").Write(w)
 		return
 	}
@@ -613,11 +675,188 @@ func (prov *ProvisioningAPI) PostUpdateProfile(w http.ResponseWriter, r *http.Re
 	exhttp.WriteEmptyJSONResponse(w, http.StatusOK)
 }
 
-func (prov *ProvisioningAPI) PostPaginate(w http.ResponseWriter, r *http.Request) {
-	if !prov.br.Capabilities.BatchSending {
-		mautrix.MUnrecognized.WithMessage("Homeserver does not support batch sending historical messages").Write(w)
+func (prov *ProvisioningAPI) PostViewingChat(w http.ResponseWriter, r *http.Request) {
+	prov.handleViewingChat(w, r, true)
+}
+
+func (prov *ProvisioningAPI) DeleteViewingChat(w http.ResponseWriter, r *http.Request) {
+	prov.handleViewingChat(w, r, false)
+}
+
+func (prov *ProvisioningAPI) handleViewingChat(w http.ResponseWriter, r *http.Request, viewing bool) {
+	portal, err := prov.br.Bridge.GetPortalByMXID(r.Context(), id.RoomID(r.PathValue("roomID")))
+	if err != nil {
+		zerolog.Ctx(r.Context()).Err(err).Msg("Failed to get portal for viewing chat")
+		RespondWithError(w, err, "Internal error getting portal")
 		return
-	} else if !prov.br.Config.Backfill.Queue.Manual {
+	} else if portal == nil {
+		mautrix.MNotFound.WithMessage("Portal not found").Write(w)
+		return
+	}
+	login, _, err := portal.FindPreferredLogin(r.Context(), prov.GetUser(r), false)
+	if err != nil {
+		RespondWithError(w, err, "Internal error getting login for portal")
+		return
+	}
+	api, ok := login.Client.(bridgev2.ChatViewingNetworkAPI)
+	if !ok {
+		mautrix.MUnrecognized.WithMessage("This bridge does not support viewing chats").Write(w)
+		return
+	}
+	deviceID := id.DeviceID(r.URL.Query().Get("device_id"))
+	if viewing && deviceID != "" {
+		prov.clearViewingChatOnOtherLogins(r.Context(), prov.GetUser(r), login.ID, deviceID)
+	}
+	vc := prov.lockViewingChat(login.ID)
+	defer prov.unlockViewingChat(login.ID, vc)
+	device := vc.devices[deviceID]
+	isSamePortal := device != nil && device.portal.PortalKey == portal.PortalKey
+	var next *viewingChatDevice
+	if viewing {
+		next = &viewingChatDevice{portal: portal, openedAt: time.Now()}
+		if isSamePortal {
+			next.openedAt = device.openedAt
+		}
+	} else if !isSamePortal {
+		exhttp.WriteEmptyJSONResponse(w, http.StatusOK)
+		return
+	}
+	err = prov.setViewingChatDevice(r.Context(), login, api, vc, deviceID, next)
+	if err != nil {
+		RespondWithError(w, err, "Internal error handling viewing chat")
+		return
+	}
+	exhttp.WriteEmptyJSONResponse(w, http.StatusOK)
+}
+
+func (prov *ProvisioningAPI) clearViewingChatOnOtherLogins(ctx context.Context, user *bridgev2.User, loginID networkid.UserLoginID, deviceID id.DeviceID) {
+	for _, otherLogin := range user.GetUserLogins() {
+		if otherLogin.ID == loginID {
+			continue
+		}
+		prov.viewingChatsLock.Lock()
+		_, ok := prov.viewingChats[otherLogin.ID]
+		prov.viewingChatsLock.Unlock()
+		if !ok {
+			continue
+		}
+		vc := prov.lockViewingChat(otherLogin.ID)
+		if _, ok = vc.devices[deviceID]; ok {
+			api, isViewingAPI := otherLogin.Client.(bridgev2.ChatViewingNetworkAPI)
+			if !isViewingAPI || prov.setViewingChatDevice(ctx, otherLogin, api, vc, deviceID, nil) != nil {
+				vc.devices[deviceID].timer.Stop()
+				delete(vc.devices, deviceID)
+			}
+		}
+		prov.unlockViewingChat(otherLogin.ID, vc)
+	}
+}
+
+func (prov *ProvisioningAPI) lockViewingChat(loginID networkid.UserLoginID) *viewingChat {
+	for {
+		prov.viewingChatsLock.Lock()
+		vc, ok := prov.viewingChats[loginID]
+		if !ok {
+			vc = &viewingChat{devices: make(map[id.DeviceID]*viewingChatDevice)}
+			prov.viewingChats[loginID] = vc
+		}
+		prov.viewingChatsLock.Unlock()
+		vc.lock.Lock()
+		if !vc.removed {
+			return vc
+		}
+		vc.lock.Unlock()
+	}
+}
+
+func (prov *ProvisioningAPI) unlockViewingChat(loginID networkid.UserLoginID, vc *viewingChat) {
+	if len(vc.devices) == 0 && vc.current == nil {
+		vc.removed = true
+		prov.viewingChatsLock.Lock()
+		if prov.viewingChats[loginID] == vc {
+			delete(prov.viewingChats, loginID)
+		}
+		prov.viewingChatsLock.Unlock()
+	}
+	vc.lock.Unlock()
+}
+
+func (prov *ProvisioningAPI) setViewingChatDevice(
+	ctx context.Context,
+	login *bridgev2.UserLogin,
+	api bridgev2.ChatViewingNetworkAPI,
+	vc *viewingChat,
+	deviceID id.DeviceID,
+	next *viewingChatDevice,
+) error {
+	if vc.client != login.Client {
+		vc.client, vc.current = login.Client, nil
+	}
+	prev := vc.devices[deviceID]
+	if next != nil {
+		vc.devices[deviceID] = next
+	} else {
+		delete(vc.devices, deviceID)
+	}
+	var winner *viewingChatDevice
+	for _, device := range vc.devices {
+		if winner == nil || device.openedAt.After(winner.openedAt) {
+			winner = device
+		}
+	}
+	var portal *bridgev2.Portal
+	if winner != nil {
+		portal = winner.portal
+	}
+	if (portal == nil) != (vc.current == nil) || (portal != nil && portal.PortalKey != vc.current.PortalKey) {
+		err := api.HandleMatrixViewingChat(ctx, &bridgev2.MatrixViewingChat{Portal: portal})
+		if err != nil {
+			if prev != nil {
+				vc.devices[deviceID] = prev
+			} else {
+				delete(vc.devices, deviceID)
+			}
+			return err
+		}
+		vc.current = portal
+	}
+	if prev != nil {
+		prev.timer.Stop()
+	}
+	if next != nil {
+		next.timer = time.AfterFunc(viewingChatTimeout, func() {
+			prov.expireViewingChatDevice(login, deviceID, next)
+		})
+	}
+	return nil
+}
+
+func (prov *ProvisioningAPI) expireViewingChatDevice(login *bridgev2.UserLogin, deviceID id.DeviceID, expired *viewingChatDevice) {
+	vc := prov.lockViewingChat(login.ID)
+	defer prov.unlockViewingChat(login.ID, vc)
+	if vc.devices[deviceID] != expired {
+		return
+	}
+	api, ok := login.Client.(bridgev2.ChatViewingNetworkAPI)
+	if !ok || !login.Client.IsLoggedIn() {
+		delete(vc.devices, deviceID)
+		vc.client, vc.current = nil, nil
+		return
+	}
+	login.Log.Debug().
+		Object("portal_key", expired.portal.PortalKey).
+		Stringer("device_id", deviceID).
+		Msg("Viewing chat timed out")
+	err := prov.setViewingChatDevice(login.Log.WithContext(prov.br.Bridge.BackgroundCtx), login, api, vc, deviceID, nil)
+	if err != nil {
+		login.Log.Err(err).Msg("Failed to clear viewing chat after timeout")
+		delete(vc.devices, deviceID)
+		vc.current = nil
+	}
+}
+
+func (prov *ProvisioningAPI) PostPaginate(w http.ResponseWriter, r *http.Request) {
+	if !prov.br.Config.Backfill.Queue.Manual {
 		mautrix.MUnrecognized.WithMessage("Manual backfill is not enabled").Write(w)
 		return
 	}
@@ -652,6 +891,7 @@ func (prov *ProvisioningAPI) PostPaginate(w http.ResponseWriter, r *http.Request
 		prov.br.Bridge.WakeupBackfillQueue(&bridgev2.ManualBackfill{
 			Source:     login,
 			Portal:     portal,
+			RequestCtx: r.Context(),
 			LogContext: copyRequestIDToLogContext(r),
 			DoneCallback: func(err error) {
 				if done.Swap(true) {
@@ -720,7 +960,7 @@ func (prov *ProvisioningAPI) PostResolveMedia(w http.ResponseWriter, r *http.Req
 		return
 	}
 	var params provisionutil.ReqResolveMedia
-	err := json.NewDecoder(r.Body).Decode(&params)
+	err := json.UnmarshalRead(r.Body, &params)
 	if err != nil {
 		zerolog.Ctx(r.Context()).Err(err).Msg("Failed to decode request body")
 		mautrix.MNotJSON.WithMessage("Failed to decode request body").Write(w)

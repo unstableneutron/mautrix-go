@@ -9,8 +9,9 @@ package federation
 import (
 	"crypto/ed25519"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -76,11 +77,11 @@ func GenerateSigningKey() *SigningKey {
 type ServerKeyResponse struct {
 	ServerName    string                         `json:"server_name"`
 	VerifyKeys    map[id.KeyID]ServerVerifyKey   `json:"verify_keys"`
-	OldVerifyKeys map[id.KeyID]OldVerifyKey      `json:"old_verify_keys,omitempty"`
-	Signatures    map[string]map[id.KeyID]string `json:"signatures,omitempty"`
+	OldVerifyKeys map[id.KeyID]OldVerifyKey      `json:"old_verify_keys,omitzero"`
+	Signatures    map[string]map[id.KeyID]string `json:"signatures,omitzero"`
 	ValidUntilTS  jsontime.UnixMilli             `json:"valid_until_ts"`
 
-	Raw json.RawMessage `json:"-"`
+	Unknown jsontext.Value `json:",embed,unknown"`
 }
 
 type QueryKeysResponse struct {
@@ -103,22 +104,28 @@ func (skr *ServerKeyResponse) VerifySelfSignature() error {
 		return fmt.Errorf("no keys in response")
 	}
 	for keyID, key := range skr.VerifyKeys {
-		if err := signutil.VerifyJSON(skr.ServerName, keyID, key.Key, skr.Raw); err != nil {
+		if err := signutil.VerifyJSON(skr.ServerName, keyID, key.Key, skr); err != nil {
 			return fmt.Errorf("failed to verify self signature for key %s: %w", keyID, err)
 		}
 	}
 	return nil
 }
 
-type marshalableSKR ServerKeyResponse
-
-func (skr *ServerKeyResponse) UnmarshalJSON(data []byte) error {
-	skr.Raw = data
-	return json.Unmarshal(data, (*marshalableSKR)(skr))
+func (skr *ServerKeyResponse) Clone() *ServerKeyResponse {
+	cloned := *skr
+	cloned.VerifyKeys = maps.Clone(skr.VerifyKeys)
+	cloned.OldVerifyKeys = maps.Clone(skr.OldVerifyKeys)
+	cloned.Signatures = make(map[string]map[id.KeyID]string, len(skr.Signatures))
+	for server, sigs := range skr.Signatures {
+		cloned.Signatures[server] = maps.Clone(sigs)
+	}
+	return &cloned
 }
 
 type ServerVerifyKey struct {
 	Key id.SigningKey `json:"key"`
+
+	Unknown jsontext.Value `json:",embed,unknown"`
 }
 
 func (svk *ServerVerifyKey) Decode() (ed25519.PublicKey, error) {
@@ -128,6 +135,8 @@ func (svk *ServerVerifyKey) Decode() (ed25519.PublicKey, error) {
 type OldVerifyKey struct {
 	Key       id.SigningKey      `json:"key"`
 	ExpiredTS jsontime.UnixMilli `json:"expired_ts"`
+
+	Unknown jsontext.Value `json:",embed,unknown"`
 }
 
 func (sk *SigningKey) SignJSON(data any) (string, error) {
@@ -146,7 +155,7 @@ func (sk *SigningKey) SignJSON(data any) (string, error) {
 	return base64.RawStdEncoding.EncodeToString(sk.SignCanonicalJSON(marshaled)), err
 }
 
-func (sk *SigningKey) SignCanonicalJSON(data json.RawMessage) []byte {
+func (sk *SigningKey) SignCanonicalJSON(data jsontext.Value) []byte {
 	return ed25519.Sign(sk.Priv, data)
 }
 

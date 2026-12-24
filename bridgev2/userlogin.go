@@ -13,6 +13,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -38,9 +39,12 @@ type UserLogin struct {
 
 	spaceCreateLock sync.Mutex
 	deleteLock      sync.Mutex
-	deleted         bool // protected by deleteLock; a deleted object cannot act on a replacement ID
+	disconnectLock  sync.Mutex
+	disconnected    bool
 	clientStarted   bool // protected by deleteLock; Connect runs once per client instance
-	disconnectOnce  sync.Once
+
+	deleted          atomic.Bool
+	portalCreateLock sync.RWMutex
 }
 
 var ErrorOnUserLoginLoadFail = false
@@ -239,7 +243,7 @@ func (user *User) NewLogin(ctx context.Context, data *database.UserLogin, params
 		// wait for this lock while holding cacheLock: Disconnect can use caches.
 		existing.deleteLock.Lock()
 		defer existing.deleteLock.Unlock()
-		if existing.deleted {
+		if existing.deleted.Load() {
 			return nil, ErrLoginChangedConcurrently
 		}
 		existingClient = existing.Client
@@ -344,7 +348,7 @@ func (ul *UserLogin) Delete(ctx context.Context, state status.BridgeState, opts 
 		Msg("Deleting user login")
 	ul.deleteLock.Lock()
 	defer ul.deleteLock.Unlock()
-	if ul.deleted {
+	if ul.deleted.Load() {
 		return
 	}
 	// Connectors with independently durable credential epochs must retire them
@@ -355,24 +359,27 @@ func (ul *UserLogin) Delete(ctx context.Context, state status.BridgeState, opts 
 			return
 		}
 	}
+	ul.deleted.Store(true)
 	if opts.LogoutRemote {
 		ul.Client.LogoutRemote(ctx)
 	}
 	ul.Disconnect()
 	var portals []*database.UserPortal
 	var err error
+	ul.portalCreateLock.Lock()
 	if cleanupRooms {
 		portals, err = ul.Bridge.DB.UserPortal.GetAllForLogin(ctx, ul.UserLogin)
 		if err != nil {
 			ul.Log.Err(err).Msg("Failed to get user portals")
 		}
 	}
+	ul.portalCreateLock.Unlock()
 	err = ul.Bridge.DB.UserLogin.Delete(ctx, ul.ID)
 	if err != nil {
 		ul.Log.Err(err).Msg("Failed to delete user login")
+		ul.deleted.Store(false)
 		return
 	}
-	ul.deleted = true
 	if !opts.unlocked {
 		ul.Bridge.cacheLock.Lock()
 	}
@@ -401,6 +408,8 @@ func (ul *UserLogin) Delete(ctx context.Context, state status.BridgeState, opts 
 }
 
 func (ul *UserLogin) deleteSpace(ctx context.Context) {
+	ul.spaceCreateLock.Lock()
+	defer ul.spaceCreateLock.Unlock()
 	if ul.SpaceRoom == "" {
 		return
 	}
@@ -437,7 +446,13 @@ func DeleteManyPortals(ctx context.Context, portals []*Portal, errorCallback fun
 	slices.SortFunc(portals, func(a, b *Portal) int {
 		return cmp.Compare(getDepth(b), getDepth(a))
 	})
-	for _, portal := range portals {
+	for i, portal := range portals {
+		if ctx.Err() != nil {
+			zerolog.Ctx(ctx).Warn().Err(ctx.Err()).
+				Int("remaining_portals", len(portals)-i).
+				Msg("Context canceled, stopping portal cleanup")
+			return
+		}
 		err := portal.Delete(ctx)
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).
@@ -598,9 +613,13 @@ func (ul *UserLogin) Disconnect() {
 }
 
 func (ul *UserLogin) DisconnectWithTimeout(timeout time.Duration) {
-	ul.disconnectOnce.Do(func() {
-		ul.disconnectInternal(timeout)
-	})
+	ul.disconnectLock.Lock()
+	defer ul.disconnectLock.Unlock()
+	if ul.disconnected {
+		return
+	}
+	ul.disconnected = true
+	ul.disconnectInternal(timeout)
 }
 
 func (ul *UserLogin) disconnectInternal(timeout time.Duration) {
@@ -633,7 +652,7 @@ func (ul *UserLogin) disconnectInternal(timeout time.Duration) {
 func (ul *UserLogin) reconnectClient(ctx context.Context) error {
 	ul.deleteLock.Lock()
 	defer ul.deleteLock.Unlock()
-	if ul.deleted {
+	if ul.deleted.Load() {
 		return ErrLoginChangedConcurrently
 	}
 	oldClient := ul.Client
@@ -647,7 +666,9 @@ func (ul *UserLogin) reconnectClient(ctx context.Context) error {
 	} else {
 		zerolog.Ctx(ctx).Debug().Msg("Recreated user login client")
 	}
-	ul.disconnectOnce = sync.Once{}
+	ul.disconnectLock.Lock()
+	ul.disconnected = false
+	ul.disconnectLock.Unlock()
 	ul.clientStarted = false
 	ul.connectLocked(ctx)
 	return nil
@@ -662,7 +683,7 @@ func (ul *UserLogin) Connect(ctx context.Context) {
 }
 
 func (ul *UserLogin) connectLocked(ctx context.Context) {
-	if ul.deleted || ul.clientStarted {
+	if ul.deleted.Load() || ul.clientStarted {
 		return
 	}
 	ul.clientStarted = true

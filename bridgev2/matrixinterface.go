@@ -139,6 +139,11 @@ type MatrixConnectorWithBeeperStreams interface {
 	GetBeeperStreamPublisher() BeeperStreamPublisher
 }
 
+type MatrixConnectorWithEventSizeLimit interface {
+	MatrixConnector
+	GetEventSizeLimit(ctx context.Context, roomID id.RoomID) int
+}
+
 type DirectNotificationData struct {
 	Portal    *Portal
 	Sender    *Ghost
@@ -250,6 +255,11 @@ type StreamOrderReadingMatrixAPI interface {
 type MarkAsDMMatrixAPI interface {
 	MatrixAPI
 	MarkAsDM(ctx context.Context, roomID id.RoomID, otherUser id.UserID) error
+}
+
+type MarkAsDoneMatrixAPI interface {
+	MatrixAPI
+	MarkAsDone(ctx context.Context, roomID id.RoomID) error
 }
 
 // MatrixAPIWithArbitraryRoomState is an extension of MatrixAPI that allows fetching arbitrary state events from a room.

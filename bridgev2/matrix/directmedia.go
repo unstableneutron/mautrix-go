@@ -34,7 +34,7 @@ const MediaIDPrefix = "\U0001F408"
 const EncryptedMediaIDPrefix = "\U0001F63C"
 const MediaIDTruncatedHashLength = 16
 const EncryptedMediaIDRandomPartLength = 8
-const ContentURIMaxLength = 255
+const ContentURIMaxLength = 511
 
 func init() {
 	if len(MediaIDPrefix) != len(EncryptedMediaIDPrefix) {
@@ -56,6 +56,7 @@ func (br *Connector) initDirectMedia() error {
 		return fmt.Errorf("failed to initialize media proxy: %w", err)
 	}
 	br.MediaProxy.RegisterRoutes(br.AS.Router, br.Log.With().Str("component", "media proxy").Logger())
+	br.MediaProxy.CreateTemp = br.CreateTemp
 	br.dmaSigKey = sha256.Sum256(br.MediaProxy.GetServerKey().Priv.Seed())
 	if br.Config.DirectMedia.ServeOnly {
 		br.Log.Debug().Str("server_name", br.MediaProxy.GetServerName()).Msg("Enabled direct media access for existing URIs only")
