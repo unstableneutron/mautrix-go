@@ -25,6 +25,7 @@ import (
 	"go.mau.fi/util/exerrors"
 	"go.mau.fi/util/exhttp"
 	"go.mau.fi/util/exstrings"
+	"go.mau.fi/util/exsync"
 	"go.mau.fi/util/jsontime"
 	"go.mau.fi/util/l10n"
 	"go.mau.fi/util/requestlog"
@@ -86,8 +87,7 @@ type ProvisioningAPI struct {
 	startedAt                time.Time
 	loginsLock               sync.RWMutex
 
-	matrixAuthCache     map[string]matrixAuthCacheEntry
-	matrixAuthCacheLock sync.Mutex
+	matrixAuthCache *exsync.Map[string, matrixAuthCacheEntry]
 
 	viewingChats     map[networkid.UserLoginID]*viewingChat
 	viewingChatsLock sync.Mutex
@@ -146,7 +146,7 @@ func inputRequestIDMiddleware(header string) exhttp.Middleware {
 }
 
 func (prov *ProvisioningAPI) Init() {
-	prov.matrixAuthCache = make(map[string]matrixAuthCacheEntry)
+	prov.matrixAuthCache = exsync.NewMap[string, matrixAuthCacheEntry]()
 	prov.viewingChats = make(map[networkid.UserLoginID]*viewingChat)
 	prov.logins = make(map[string]*ProvLogin)
 	prov.completedLogins = make(map[string]*completedLoginData)
@@ -240,9 +240,7 @@ func (prov *ProvisioningAPI) Init() {
 }
 
 func (prov *ProvisioningAPI) checkMatrixAuth(ctx context.Context, userID id.UserID, token string) error {
-	prov.matrixAuthCacheLock.Lock()
-	defer prov.matrixAuthCacheLock.Unlock()
-	if cached, ok := prov.matrixAuthCache[token]; ok && cached.Expires.After(time.Now()) && cached.UserID == userID {
+	if cached, ok := prov.matrixAuthCache.Get(token); ok && cached.Expires.After(time.Now()) && cached.UserID == userID {
 		return nil
 	} else if client, err := prov.br.DoublePuppet.newClient(ctx, userID, token); err != nil {
 		return err
@@ -251,10 +249,10 @@ func (prov *ProvisioningAPI) checkMatrixAuth(ctx context.Context, userID id.User
 	} else if whoami.UserID != userID {
 		return fmt.Errorf("mismatching user ID (%q != %q)", whoami.UserID, userID)
 	} else {
-		prov.matrixAuthCache[token] = matrixAuthCacheEntry{
+		prov.matrixAuthCache.Set(token, matrixAuthCacheEntry{
 			Expires: time.Now().Add(5 * time.Minute),
 			UserID:  whoami.UserID,
-		}
+		})
 		return nil
 	}
 }
@@ -262,20 +260,17 @@ func (prov *ProvisioningAPI) checkMatrixAuth(ctx context.Context, userID id.User
 func (prov *ProvisioningAPI) checkFederatedMatrixAuth(ctx context.Context, userID id.UserID, token string) error {
 	homeserver := userID.Homeserver()
 	wrappedToken := fmt.Sprintf("%s:%s", homeserver, token)
-	// TODO smarter locking
-	prov.matrixAuthCacheLock.Lock()
-	defer prov.matrixAuthCacheLock.Unlock()
-	if cached, ok := prov.matrixAuthCache[wrappedToken]; ok && cached.Expires.After(time.Now()) && cached.UserID == userID {
+	if cached, ok := prov.matrixAuthCache.Get(wrappedToken); ok && cached.Expires.After(time.Now()) && cached.UserID == userID {
 		return nil
 	} else if validationResult, err := prov.fedClient.GetOpenIDUserInfo(ctx, homeserver, token); err != nil {
 		return fmt.Errorf("failed to validate OpenID token: %w", err)
 	} else if validationResult.Sub != userID {
 		return fmt.Errorf("mismatching user ID (%q != %q)", validationResult, userID)
 	} else {
-		prov.matrixAuthCache[wrappedToken] = matrixAuthCacheEntry{
+		prov.matrixAuthCache.Set(wrappedToken, matrixAuthCacheEntry{
 			Expires: time.Now().Add(1 * time.Hour),
 			UserID:  userID,
-		}
+		})
 		return nil
 	}
 }
@@ -519,15 +514,23 @@ type WritableError interface {
 }
 
 func RespondWithError(w http.ResponseWriter, err error, message string) {
-	respondWithError(w, err, message, "")
+	//lint:ignore SA1012 this is allowed to pass a nil context
+	respondWithError(nil, w, err, message, "")
 }
 
-func respondWithLoginError(w http.ResponseWriter, err error, message string) {
-	respondWithError(w, err, message, mautrix.LoginErrorKindInternal)
+func RespondWithErrorCtx(ctx context.Context, w http.ResponseWriter, err error, message string) {
+	respondWithError(ctx, w, err, message, "")
 }
 
-func respondWithError(w http.ResponseWriter, err error, message string, fallbackKind mautrix.LoginErrorKind) {
-	if we, ok := errors.AsType[WritableError](err); ok {
+func respondWithLoginError(ctx context.Context, w http.ResponseWriter, err error, message string) {
+	respondWithError(ctx, w, err, message, mautrix.LoginErrorKindInternal)
+}
+
+func respondWithError(ctx context.Context, w http.ResponseWriter, err error, message string, fallbackKind mautrix.LoginErrorKind) {
+	if ctx != nil && ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		zerolog.Ctx(ctx).Debug().Err(err).Msg("Request failed due to context canceled error, returning 499")
+		w.WriteHeader(499)
+	} else if we, ok := errors.AsType[WritableError](err); ok {
 		we.Write(w)
 	} else if errors.Is(err, bridgev2.ErrNotLoggedIn) {
 		mautrix.MForbidden.WithMessage("Login is not logged in").Write(w)
@@ -551,7 +554,7 @@ func (prov *ProvisioningAPI) PostViewLimitedMedia(w http.ResponseWriter, r *http
 		return
 	}
 	if err := prov.br.Bridge.ViewLimitedMedia(r.Context(), login, id.EventID(r.PathValue("eventID")), request.Limit); err != nil {
-		RespondWithError(w, err, "Failed to open media")
+		RespondWithErrorCtx(r.Context(), w, err, "Failed to open media")
 		return
 	}
 	exhttp.WriteEmptyJSONResponse(w, http.StatusOK)
@@ -564,7 +567,7 @@ func (prov *ProvisioningAPI) GetPollResults(w http.ResponseWriter, r *http.Reque
 	}
 	resp, err := provisionutil.FetchPollResults(r.Context(), login, id.EventID(r.PathValue("eventID")))
 	if err != nil {
-		RespondWithError(w, err, "Failed to fetch poll results")
+		RespondWithErrorCtx(r.Context(), w, err, "Failed to fetch poll results")
 		return
 	}
 	exhttp.WriteJSONResponse(w, http.StatusOK, resp)
@@ -577,7 +580,7 @@ func (prov *ProvisioningAPI) doResolveIdentifier(w http.ResponseWriter, r *http.
 	}
 	resp, err := provisionutil.ResolveIdentifier(r.Context(), login, r.PathValue("identifier"), createChat)
 	if err != nil {
-		RespondWithError(w, err, "Internal error resolving identifier")
+		RespondWithErrorCtx(r.Context(), w, err, "Internal error resolving identifier")
 	} else if resp == nil {
 		mautrix.MNotFound.WithMessage("Identifier not found").Write(w)
 	} else {
@@ -596,7 +599,7 @@ func (prov *ProvisioningAPI) GetContactList(w http.ResponseWriter, r *http.Reque
 	}
 	resp, err := provisionutil.GetContactList(r.Context(), login)
 	if err != nil {
-		RespondWithError(w, err, "Internal error getting contact list")
+		RespondWithErrorCtx(r.Context(), w, err, "Internal error getting contact list")
 		return
 	}
 	exhttp.WriteJSONResponse(w, http.StatusOK, resp)
@@ -620,7 +623,7 @@ func (prov *ProvisioningAPI) PostSearchUsers(w http.ResponseWriter, r *http.Requ
 	}
 	resp, err := provisionutil.SearchUsers(r.Context(), login, req.Query)
 	if err != nil {
-		RespondWithError(w, err, "Internal error searching users")
+		RespondWithErrorCtx(r.Context(), w, err, "Internal error searching users")
 		return
 	}
 	exhttp.WriteJSONResponse(w, http.StatusOK, resp)
@@ -647,9 +650,35 @@ func (prov *ProvisioningAPI) PostCreateGroup(w http.ResponseWriter, r *http.Requ
 	if login == nil {
 		return
 	}
+	if req.RoomID != "" {
+		if portal, err := prov.br.Bridge.GetPortalByMXID(r.Context(), req.RoomID); err != nil {
+			RespondWithErrorCtx(r.Context(), w, err, "Internal error checking room")
+			return
+		} else if portal != nil {
+			mautrix.MForbidden.WithMessage("Room is already bridged").Write(w)
+			return
+		} else if !login.User.Permissions.Admin {
+			member, err := prov.br.GetMemberInfo(r.Context(), req.RoomID, login.UserMXID)
+			if err != nil {
+				RespondWithErrorCtx(r.Context(), w, err, "Internal error checking room membership")
+				return
+			} else if member == nil || member.Membership != event.MembershipJoin {
+				mautrix.MForbidden.WithMessage("You're not in that room").Write(w)
+				return
+			}
+			levels, err := prov.br.GetPowerLevels(r.Context(), req.RoomID)
+			if err != nil {
+				RespondWithErrorCtx(r.Context(), w, err, "Internal error checking room power levels")
+				return
+			} else if levels.GetUserLevel(login.UserMXID) < levels.GetEventLevel(event.StateBridge) {
+				mautrix.MForbidden.WithMessage("You don't have permission to bridge that room").Write(w)
+				return
+			}
+		}
+	}
 	resp, err := provisionutil.CreateGroup(r.Context(), login, &req)
 	if err != nil {
-		RespondWithError(w, err, "Internal error creating group")
+		RespondWithErrorCtx(r.Context(), w, err, "Internal error creating group")
 		return
 	}
 	exhttp.WriteJSONResponse(w, http.StatusOK, resp)
@@ -669,7 +698,7 @@ func (prov *ProvisioningAPI) PostUpdateProfile(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if err := provisionutil.UpdateProfile(r.Context(), login, &req); err != nil {
-		RespondWithError(w, err, "Failed to update profile")
+		RespondWithErrorCtx(r.Context(), w, err, "Failed to update profile")
 		return
 	}
 	exhttp.WriteEmptyJSONResponse(w, http.StatusOK)
@@ -687,7 +716,7 @@ func (prov *ProvisioningAPI) handleViewingChat(w http.ResponseWriter, r *http.Re
 	portal, err := prov.br.Bridge.GetPortalByMXID(r.Context(), id.RoomID(r.PathValue("roomID")))
 	if err != nil {
 		zerolog.Ctx(r.Context()).Err(err).Msg("Failed to get portal for viewing chat")
-		RespondWithError(w, err, "Internal error getting portal")
+		RespondWithErrorCtx(r.Context(), w, err, "Internal error getting portal")
 		return
 	} else if portal == nil {
 		mautrix.MNotFound.WithMessage("Portal not found").Write(w)
@@ -695,7 +724,7 @@ func (prov *ProvisioningAPI) handleViewingChat(w http.ResponseWriter, r *http.Re
 	}
 	login, _, err := portal.FindPreferredLogin(r.Context(), prov.GetUser(r), false)
 	if err != nil {
-		RespondWithError(w, err, "Internal error getting login for portal")
+		RespondWithErrorCtx(r.Context(), w, err, "Internal error getting login for portal")
 		return
 	}
 	api, ok := login.Client.(bridgev2.ChatViewingNetworkAPI)
@@ -723,7 +752,7 @@ func (prov *ProvisioningAPI) handleViewingChat(w http.ResponseWriter, r *http.Re
 	}
 	err = prov.setViewingChatDevice(r.Context(), login, api, vc, deviceID, next)
 	if err != nil {
-		RespondWithError(w, err, "Internal error handling viewing chat")
+		RespondWithErrorCtx(r.Context(), w, err, "Internal error handling viewing chat")
 		return
 	}
 	exhttp.WriteEmptyJSONResponse(w, http.StatusOK)
@@ -865,19 +894,19 @@ func (prov *ProvisioningAPI) PostPaginate(w http.ResponseWriter, r *http.Request
 	portal, err := prov.br.Bridge.GetPortalByMXID(r.Context(), targetRoomID)
 	if err != nil {
 		log.Err(err).Msg("Failed to get portal for pagination")
-		RespondWithError(w, err, "Internal error getting portal")
+		RespondWithErrorCtx(r.Context(), w, err, "Internal error getting portal")
 	} else if portal == nil {
 		log.Debug().Stringer("target_room_id", targetRoomID).Msg("Paginate requested for unknown portal room")
 		mautrix.MNotFound.WithMessage("Portal not found").Write(w)
 	} else if login, _, err := portal.FindPreferredLogin(r.Context(), prov.GetUser(r), false); errors.Is(err, bridgev2.ErrNotLoggedIn) {
 		log.Debug().Err(err).Msg("Paginate requested without a logged in login for portal")
-		RespondWithError(w, err, "Internal error getting login for portal")
+		RespondWithErrorCtx(r.Context(), w, err, "Internal error getting login for portal")
 	} else if err != nil {
 		log.Err(err).Msg("Failed to get login for pagination")
-		RespondWithError(w, err, "Internal error getting login for portal")
+		RespondWithErrorCtx(r.Context(), w, err, "Internal error getting login for portal")
 	} else if task, err := prov.br.Bridge.DB.BackfillTask.GetNextForPortal(r.Context(), portal.PortalKey, false); err != nil {
 		log.Err(err).Msg("Failed to get backfill task for portal")
-		RespondWithError(w, err, "Internal error getting backfill task")
+		RespondWithErrorCtx(r.Context(), w, err, "Internal error getting backfill task")
 	} else if task == nil {
 		log.Debug().Msg("No backfill task found for portal")
 		w.WriteHeader(http.StatusNoContent)
@@ -918,6 +947,7 @@ func (prov *ProvisioningAPI) PostPaginate(w http.ResponseWriter, r *http.Request
 			ErrBridgeBackfillTimeout.WithMessage("Backfill did not complete within 25 seconds").Write(w)
 		case <-r.Context().Done():
 			log.Warn().Msg("Request cancelled while waiting for backfill to complete")
+			w.WriteHeader(499)
 		}
 	}
 }
@@ -935,7 +965,7 @@ func (prov *ProvisioningAPI) ImportImagePack(w http.ResponseWriter, r *http.Requ
 		resp, err = provisionutil.PreviewImagePack(r.Context(), login, r.URL.Query().Get("pack_url"))
 	}
 	if err != nil {
-		RespondWithError(w, err, "Internal error importing image pack")
+		RespondWithErrorCtx(r.Context(), w, err, "Internal error importing image pack")
 		return
 	}
 	exhttp.WriteJSONResponse(w, http.StatusOK, resp)
@@ -948,7 +978,7 @@ func (prov *ProvisioningAPI) ListImagePacks(w http.ResponseWriter, r *http.Reque
 	}
 	resp, err := provisionutil.ListImagePacks(r.Context(), login)
 	if err != nil {
-		RespondWithError(w, err, "Internal error listing image packs")
+		RespondWithErrorCtx(r.Context(), w, err, "Internal error listing image packs")
 		return
 	}
 	exhttp.WriteJSONResponse(w, http.StatusOK, resp)
@@ -968,7 +998,7 @@ func (prov *ProvisioningAPI) PostResolveMedia(w http.ResponseWriter, r *http.Req
 	}
 	resp, err := provisionutil.ResolveMedia(r.Context(), login, id.EventID(r.PathValue("eventID")), &params)
 	if err != nil {
-		RespondWithError(w, err, "Internal error resolving media")
+		RespondWithErrorCtx(r.Context(), w, err, "Internal error resolving media")
 		return
 	}
 	exhttp.WriteJSONResponse(w, http.StatusOK, resp)

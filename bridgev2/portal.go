@@ -171,7 +171,7 @@ func (br *Bridge) loadPortal(ctx context.Context, dbPortal *database.Portal, que
 			return nil, fmt.Errorf("failed to load parent portal (%s): %w", portal.ParentKey, err)
 		}
 	}
-	if portal.RelayLoginID != "" {
+	if portal.RelayLoginID != "" && br.Config.Relay.Enabled {
 		portal.Relay, err = br.unlockedGetExistingUserLoginByID(ctx, portal.RelayLoginID)
 		if err != nil {
 			delete(br.portalsByKey, portal.PortalKey)
@@ -653,7 +653,7 @@ func (portal *Portal) handleSingleEvent(ctx context.Context, rawEvt any, doneCal
 		if !isStateRequest && res.Error != nil && evt.evt.StateKey != nil {
 			portal.revertRoomMeta(ctx, evt.evt)
 		}
-		if isStateRequest && res.Success && !res.SkipStateEcho {
+		if isStateRequest && res.Success && !res.Ignored && !res.SkipStateEcho {
 			portal.sendRoomMeta(
 				ctx,
 				evt.sender.DoublePuppet(ctx),
@@ -845,7 +845,7 @@ func (portal *Portal) handleMatrixEvent(ctx context.Context, sender *User, evt *
 			return EventHandlingResultIgnored
 		}
 	}
-	if evt.Type == event.StateTombstone {
+	if evt.Type == event.StateTombstone && !isStateRequest {
 		// Tombstones aren't bridged so they don't need a login
 		return portal.handleMatrixTombstone(ctx, evt)
 	}
@@ -944,7 +944,9 @@ func (portal *Portal) handleMatrixEvent(ctx context.Context, sender *User, evt *
 	}
 
 	switch evt.Type {
-	case event.EventMessage, event.EventSticker, event.EventUnstablePollStart, event.EventUnstablePollResponse:
+	case event.EventMessage, event.EventSticker,
+		event.EventUnstablePollStart, event.EventUnstablePollResponse,
+		event.EventMSC4391BotCommandInvocation:
 		return portal.handleMatrixMessage(ctx, login, origSender, evt)
 	case event.EventReaction:
 		if origSender != nil {
@@ -982,6 +984,9 @@ func (portal *Portal) handleMatrixEvent(ctx context.Context, sender *User, evt *
 	case event.BeeperAcceptMessageRequest:
 		return portal.handleMatrixAcceptMessageRequest(ctx, login, origSender, evt)
 	default:
+		if isStateRequest {
+			return EventHandlingResultIgnored.WithMSSError(fmt.Errorf("%w of type %s", ErrRoomMetadataNotSupported, evt.Type))
+		}
 		return EventHandlingResultIgnored
 	}
 }
@@ -1284,6 +1289,56 @@ func (portal *Portal) parseInputTransactionID(origSender *OrigSender, evt *event
 	return networkid.RawTransactionID(strings.TrimPrefix(evt.ID.String(), database.NetworkTxnMXIDPrefix))
 }
 
+func (portal *Portal) checkCommandInvocation(
+	ctx context.Context,
+	evtType event.Type,
+	content *event.MessageEventContent,
+) (*database.Message, *EventHandlingResult) {
+	if content == nil || (content.MSC4391BotCommand == nil && content.MSC4604ButtonPress == nil) {
+		if evtType == event.EventMSC4391BotCommandInvocation {
+			return nil, new(EventHandlingResultFailed.WithMSSError(fmt.Errorf("%w: no command invocation in content", ErrUnexpectedParsedContentType)))
+		}
+		return nil, nil
+	}
+	var isForUs bool
+	invalidContent := func(err error) (*database.Message, *EventHandlingResult) {
+		if isForUs {
+			return nil, new(EventHandlingResultFailed.WithMSSError(err))
+		} else if evtType == event.EventMSC4391BotCommandInvocation {
+			return nil, new(EventHandlingResultIgnored)
+		}
+		content.MSC4604ButtonPress = nil
+		content.MSC4391BotCommand = nil
+		return nil, nil
+	}
+	if content.Mentions == nil || len(content.Mentions.UserIDs) != 1 || content.MSC4391BotCommand == nil {
+		return invalidContent(nil)
+	}
+	targetUser := content.Mentions.UserIDs[0]
+	isForUs = targetUser == portal.Bridge.Bot.GetMXID() || portal.Bridge.IsGhostMXID(targetUser)
+
+	var buttonPress *database.Message
+	var err error
+	log := zerolog.Ctx(ctx)
+	if content.MSC4604ButtonPress != nil {
+		buttonPress, err = portal.Bridge.DB.Message.GetPartByMXID(ctx, content.MSC4604ButtonPress.EventID)
+		if err != nil {
+			log.Err(err).Msg("Failed to get button press target message from database")
+			return invalidContent(fmt.Errorf("%w: failed to get button press target message: %w", ErrDatabaseError, err))
+		} else if buttonPress == nil {
+			return invalidContent(ErrButtonPressTargetNotFound)
+		}
+		isForUs = isForUs || (buttonPress.IsDoublePuppeted && targetUser == buttonPress.SenderMXID)
+		if buttonPress.Room != portal.PortalKey {
+			return invalidContent(fmt.Errorf("%w: button press target message is in a different portal", ErrButtonPressTargetNotFound))
+		}
+	}
+	if !isForUs {
+		return invalidContent(nil)
+	}
+	return buttonPress, nil
+}
+
 func (portal *Portal) handleMatrixMessage(ctx context.Context, sender *UserLogin, origSender *OrigSender, evt *event.Event) EventHandlingResult {
 	log := zerolog.Ctx(ctx)
 	var relatesTo *event.RelatesTo
@@ -1297,6 +1352,11 @@ func (portal *Portal) handleMatrixMessage(ctx context.Context, sender *UserLogin
 	} else if evt.Type == event.EventUnstablePollResponse {
 		pollResponseContent, ok = evt.Content.Parsed.(*event.PollResponseEventContent)
 		relatesTo = &pollResponseContent.RelatesTo
+	} else if evt.Type == event.EventMSC4391BotCommandInvocation {
+		var cmdContent *event.MSC4391CommandInvokeContent
+		cmdContent, ok = evt.Content.Parsed.(*event.MSC4391CommandInvokeContent)
+		msgContent = cmdContent.ToMessage()
+		relatesTo = cmdContent.RelatesTo
 	} else {
 		msgContent, ok = evt.Content.Parsed.(*event.MessageEventContent)
 		relatesTo = msgContent.RelatesTo
@@ -1326,6 +1386,9 @@ func (portal *Portal) handleMatrixMessage(ctx context.Context, sender *UserLogin
 		if msgContent == nil {
 			log.Warn().Msg("Ignoring edit of poll")
 			return EventHandlingResultFailed.WithMSSError(fmt.Errorf("%w of polls", ErrEditsNotSupported))
+		} else if msgContent.MSC4391BotCommand != nil || msgContent.MSC4604ButtonPress != nil {
+			log.Warn().Msg("Ignoring edit of command invocation")
+			return EventHandlingResultFailed.WithMSSError(fmt.Errorf("%w of command invocations", ErrEditsNotSupported))
 		}
 		return portal.handleMatrixEdit(ctx, sender, origSender, evt, msgContent, caps)
 	}
@@ -1356,8 +1419,18 @@ func (portal *Portal) handleMatrixMessage(ctx context.Context, sender *UserLogin
 			log.Debug().Msg("Ignoring poll event as network connector doesn't implement PollHandlingNetworkAPI")
 			return EventHandlingResultIgnored.WithMSSError(ErrPollsNotSupported)
 		}
+	} else {
+		return EventHandlingResultFailed.WithMSSError(fmt.Errorf("%w: nil content", ErrUnexpectedParsedContentType))
 	}
 
+	buttonPress, res := portal.checkCommandInvocation(ctx, evt.Type, msgContent)
+	if res != nil {
+		return *res
+	}
+	if msgContent != nil && msgContent.MSC4391BotCommand != nil && origSender != nil {
+		log.Debug().Msg("Ignoring command invocation from relayed user")
+		return EventHandlingResultIgnored.WithMSSError(ErrIgnoringButtonFromRelayedUser)
+	}
 	var threadRoot, replyTo, voteTo *database.Message
 	if evt.Type == event.EventUnstablePollResponse {
 		voteTo, err = portal.Bridge.DB.Message.GetPartByMXID(ctx, relatesTo.GetReferenceID())
@@ -1430,8 +1503,9 @@ func (portal *Portal) handleMatrixMessage(ctx context.Context, sender *UserLogin
 
 			InputTransactionID: portal.parseInputTransactionID(origSender, evt),
 		},
-		ThreadRoot: threadRoot,
-		ReplyTo:    replyTo,
+		ThreadRoot:  threadRoot,
+		ReplyTo:     replyTo,
+		ButtonPress: buttonPress,
 	}
 	if portal.Bridge.Config.DeduplicateMatrixMessages {
 		if part, err := portal.Bridge.DB.Message.GetPartByTxnID(ctx, portal.Receiver, evt.ID, wrappedMsgEvt.InputTransactionID); err != nil {
@@ -1454,24 +1528,43 @@ func (portal *Portal) handleMatrixMessage(ctx context.Context, sender *UserLogin
 
 	var resp *MatrixMessageResponse
 	if msgContent != nil {
-		resp, err = sender.Client.HandleMatrixMessage(ctx, wrappedMsgEvt)
+		if msgContent.MSC4391BotCommand != nil {
+			invoker, ok := sender.Client.(CommandHandlingNetworkAPI)
+			if !ok {
+				return EventHandlingResultIgnored.WithMSSError(ErrCommandsNotSupported)
+			}
+			resp, err = invoker.HandleMatrixCommandInvocation(ctx, wrappedMsgEvt)
+		} else {
+			resp, err = sender.Client.HandleMatrixMessage(ctx, wrappedMsgEvt)
+		}
 	} else if pollContent != nil {
-		resp, err = sender.Client.(PollHandlingNetworkAPI).HandleMatrixPollStart(ctx, &MatrixPollStart{
+		pollEvt := &MatrixPollStart{
 			MatrixMessage: *wrappedMsgEvt,
 			Content:       pollContent,
-		})
+		}
+		resp, err = sender.Client.(PollHandlingNetworkAPI).HandleMatrixPollStart(ctx, pollEvt)
+		wrappedMsgEvt.pendingSaves = pollEvt.pendingSaves
 	} else if pollResponseContent != nil {
-		resp, err = sender.Client.(PollHandlingNetworkAPI).HandleMatrixPollVote(ctx, &MatrixPollVote{
+		voteEvt := &MatrixPollVote{
 			MatrixMessage: *wrappedMsgEvt,
 			VoteTo:        voteTo,
 			Content:       pollResponseContent,
-		})
+		}
+		resp, err = sender.Client.(PollHandlingNetworkAPI).HandleMatrixPollVote(ctx, voteEvt)
+		wrappedMsgEvt.pendingSaves = voteEvt.pendingSaves
 	} else {
 		log.Error().Msg("Failed to handle Matrix message: all contents are nil?")
 		return EventHandlingResultFailed.WithMSSError(fmt.Errorf("all contents are nil"))
 	}
 	if err != nil {
 		log.Err(err).Msg("Failed to handle Matrix message")
+		if WrapErrorInStatus(err).Status != event.MessageStatusPending {
+			portal.outgoingMessagesLock.Lock()
+			for _, save := range wrappedMsgEvt.pendingSaves {
+				save.timeouted = true
+			}
+			portal.outgoingMessagesLock.Unlock()
+		}
 		return EventHandlingResultFailed.WithMSSError(err)
 	}
 	message := wrappedMsgEvt.fillDBMessage(resp.DB)
@@ -1483,7 +1576,9 @@ func (portal *Portal) handleMatrixMessage(ctx context.Context, sender *UserLogin
 		portal.outgoingMessagesLock.Unlock()
 	} else {
 		if resp.DB == nil {
-			log.Error().Msg("Network connector didn't return a message to save")
+			if evt.Type != event.EventMSC4391BotCommandInvocation {
+				log.Error().Msg("Network connector didn't return a message to save")
+			}
 		} else {
 			if portal.Bridge.Config.OutgoingMessageReID {
 				message.MXID = portal.Bridge.Matrix.GenerateDeterministicEventID(portal.MXID, portal.PortalKey, message.ID, message.PartID)
@@ -1592,6 +1687,32 @@ func (evt *MatrixMessage) RemovePending(txnID networkid.TransactionID) {
 	}
 	delete(evt.Portal.outgoingMessages, txnID)
 	evt.Portal.outgoingMessagesLock.Unlock()
+}
+
+type AsyncMessageResponse struct{}
+
+// DoAsync runs a message handling task in the background.
+// It's only meant for things like command/button handling, which won't result in a real message.
+func (evt *MatrixMessage) DoAsync(ctx context.Context, task func(context.Context) (*AsyncMessageResponse, error)) (*MatrixMessageResponse, error) {
+	go func(ctx context.Context) {
+		defer func() {
+			v := recover()
+			if v != nil {
+				zerolog.Ctx(ctx).
+					Err(exerrors.RecoverToError(v)).
+					Bytes(zerolog.ErrorStackFieldName, debug.Stack()).
+					Msg("Async message handler panicked")
+				evt.Portal.sendErrorStatus(ctx, evt.Event, ErrPanicInEventHandler)
+			}
+		}()
+		_, err := task(ctx)
+		if err != nil {
+			evt.Portal.sendErrorStatus(ctx, evt.Event, err)
+		} else {
+			evt.Portal.sendSuccessStatus(ctx, evt.Event, 0, evt.Event.ID, nil)
+		}
+	}(zerolog.Ctx(ctx).WithContext(evt.Portal.backgroundCtx))
+	return &MatrixMessageResponse{Pending: true}, nil
 }
 
 func (evt *MatrixMessage) fillDBMessage(message *database.Message) *database.Message {
@@ -1855,9 +1976,24 @@ func (portal *Portal) handleMatrixReaction(ctx context.Context, sender *UserLogi
 		return EventHandlingResultFailed.WithMSSError(fmt.Errorf("%w: failed to check for existing reaction: %w", ErrDatabaseError, err))
 	} else if existing != nil {
 		if existing.EmojiID != "" || existing.Emoji == preResp.Emoji {
-			log.Debug().Msg("Ignoring duplicate reaction")
-			portal.sendSuccessStatus(ctx, evt, 0, deterministicID, nil)
-			return EventHandlingResultIgnored.WithEventID(deterministicID)
+			updated := *existing
+			updated.MXID = evt.ID
+			if deterministicID != "" {
+				updated.MXID = deterministicID
+			}
+			if existing.MXID == updated.MXID {
+				log.Debug().Msg("Ignoring duplicate reaction")
+				return EventHandlingResultIgnored.WithEventID(deterministicID)
+			}
+			log.Debug().Stringer("old_reaction_mxid", existing.MXID).Msg("Replacing duplicate reaction")
+			updated.SenderMXID = evt.Sender
+			err = portal.Bridge.DB.Reaction.Upsert(ctx, &updated)
+			if err != nil {
+				log.Err(err).Msg("Failed to save duplicate reaction to database")
+				return EventHandlingResultFailed.WithMSSError(fmt.Errorf("%w: failed to save duplicate reaction: %w", ErrDatabaseError, err))
+			}
+			defer removeOutdatedReaction(existing, false)
+			return EventHandlingResultSuccess.WithEventID(deterministicID)
 		}
 		react.ReactionToOverride = existing
 		defer removeOutdatedReaction(existing, false)
@@ -2265,17 +2401,7 @@ func (portal *Portal) handleMatrixMembership(
 			Str("prev_membership", string(prevContent.Membership)).
 			Str("target_user_id", evt.GetStateKey())
 	})
-	api, ok := sender.Client.(MembershipHandlingNetworkAPI)
-	if !ok {
-		return EventHandlingResultIgnored.WithMSSError(ErrMembershipNotSupported)
-	}
 	targetMXID := id.UserID(*evt.StateKey)
-	target, err := portal.getTargetUser(ctx, targetMXID)
-	if err != nil {
-		log.Err(err).Msg("Failed to get member event target")
-		return EventHandlingResultFailed.WithMSSError(err)
-	}
-
 	membershipChangeType := MembershipChangeType{
 		From:   prevContent.Membership,
 		To:     content.Membership,
@@ -2285,8 +2411,17 @@ func (portal *Portal) handleMatrixMembership(
 		sender.inPortalCache.Remove(portal.PortalKey)
 		if !portal.Bridge.Config.BridgeMatrixLeave {
 			log.Debug().Str("prev_membership", string(membershipChangeType.From)).Msg("Dropping leave event")
-			return EventHandlingResultIgnored
+			return EventHandlingResultSuccess
 		}
+	}
+	api, ok := sender.Client.(MembershipHandlingNetworkAPI)
+	if !ok {
+		return EventHandlingResultIgnored.WithMSSError(ErrMembershipNotSupported)
+	}
+	target, err := portal.getTargetUser(ctx, targetMXID)
+	if err != nil {
+		log.Err(err).Msg("Failed to get member event target")
+		return EventHandlingResultFailed.WithMSSError(err)
 	}
 	targetGhost, _ := target.(*Ghost)
 	membershipChange := &MatrixMembershipChange{
@@ -2352,7 +2487,7 @@ func (portal *Portal) handleMatrixMembership(
 			nil,
 		)
 	}
-	return EventHandlingResultSuccess.WithMSS().WithSkipStateEcho(didRedirectInvite)
+	return EventHandlingResultSuccess.WithMSS().WithSkipStateEcho(didRedirectInvite || (res != nil && res.SkipStateEcho))
 }
 
 func makePLChange(old, new int, newIsSet bool) *SinglePowerLevelChange {
@@ -2608,7 +2743,19 @@ func (portal *Portal) UpdateMatrixRoomID(
 	// and unlock it before return if nothing goes wrong.
 	unlockCacheLock := sync.OnceFunc(portal.Bridge.cacheLock.Unlock)
 	defer unlockCacheLock()
-	if existingPortal, alreadyExists := portal.Bridge.portalsByMXID[newRoomID]; alreadyExists && !params.OverwriteOldPortal {
+	existingPortal, alreadyExists := portal.Bridge.portalsByMXID[newRoomID]
+	if !alreadyExists {
+		dbPortal, err := portal.Bridge.DB.Portal.GetByMXID(ctx, newRoomID)
+		if err != nil {
+			return fmt.Errorf("failed to check if replacement room is a portal: %w", err)
+		}
+		existingPortal, err = portal.Bridge.loadPortalWithCacheCheck(ctx, dbPortal)
+		if err != nil {
+			return fmt.Errorf("failed to load existing portal for replacement room: %w", err)
+		}
+		alreadyExists = existingPortal != nil
+	}
+	if alreadyExists && !params.OverwriteOldPortal {
 		log.Warn().Msg("Replacement room is already a portal, ignoring")
 		return ErrTargetRoomIsPortal
 	} else if alreadyExists {
@@ -2738,10 +2885,6 @@ func (portal *Portal) handleMatrixRedaction(
 	})
 	deletingAPI, deleteOK := sender.Client.(RedactionHandlingNetworkAPI)
 	reactingAPI, reactOK := sender.Client.(ReactionHandlingNetworkAPI)
-	if !deleteOK && !reactOK {
-		log.Debug().Msg("Ignoring redaction without checking target as network connector doesn't implement RedactionHandlingNetworkAPI nor ReactionHandlingNetworkAPI")
-		return EventHandlingResultIgnored.WithMSSError(ErrRedactionsNotSupported)
-	}
 	var redactionTargetReaction *database.Reaction
 	redactionTargetMsg, err := portal.Bridge.DB.Message.GetPartByMXID(ctx, content.Redacts)
 	if err != nil {
@@ -2788,7 +2931,7 @@ func (portal *Portal) handleMatrixRedaction(
 		return EventHandlingResultFailed.WithMSSError(fmt.Errorf("redaction %w", ErrTargetMessagePending))
 	} else {
 		log.Debug().Msg("Redaction target message not found in database")
-		return EventHandlingResultIgnored.WithMSSError(fmt.Errorf("redaction %w", ErrTargetMessageNotFound))
+		return EventHandlingResultIgnored.WithMSS()
 	}
 	if err != nil {
 		log.Err(err).Msg("Failed to handle Matrix redaction")
@@ -3592,7 +3735,8 @@ func (portal *Portal) handleRemoteEdit(ctx context.Context, source *UserLogin, e
 	if bundledEvt, ok := evt.(RemoteEventWithBundledParts); ok {
 		existing = bundledEvt.GetTargetDBMessage()
 	}
-	if existing == nil {
+	bundled := existing != nil
+	if !bundled {
 		var err error
 		existing, err = portal.getAllTargetMessageParts(ctx, source, evt)
 		if err != nil {
@@ -3600,7 +3744,7 @@ func (portal *Portal) handleRemoteEdit(ctx context.Context, source *UserLogin, e
 			return EventHandlingResultFailed.WithError(err)
 		}
 	}
-	if existing == nil {
+	if len(existing) == 0 || (!bundled && existing[0].Room != portal.PortalKey) {
 		log.Warn().Msg("Edit target message not found")
 		return EventHandlingResultIgnored
 	}
@@ -3913,11 +4057,12 @@ func (portal *Portal) handleRemoteReactionSync(ctx context.Context, source *User
 	if err != nil {
 		log.Err(err).Msg("Failed to get target message for reaction")
 		return EventHandlingResultFailed.WithError(err)
-	} else if targetMessage == nil {
+	} else if targetMessage == nil || targetMessage.Room != portal.PortalKey {
 		// TODO use deterministic event ID as target if applicable?
 		log.Warn().Msg("Target message for reaction not found")
 		return EventHandlingResultIgnored
 	} else if targetMessage.HasFakeMXID() {
+		log.Debug().Msg("Target message for reaction has fake mxid")
 		return EventHandlingResultIgnored
 	}
 	var existingReactions []*database.Reaction
@@ -4055,11 +4200,12 @@ func (portal *Portal) handleRemoteReaction(ctx context.Context, source *UserLogi
 	if err != nil {
 		log.Err(err).Msg("Failed to get target message for reaction")
 		return EventHandlingResultFailed.WithError(err)
-	} else if targetMessage == nil {
+	} else if targetMessage == nil || targetMessage.Room != portal.PortalKey {
 		// TODO use deterministic event ID as target if applicable?
 		log.Warn().Msg("Target message for reaction not found")
 		return EventHandlingResultIgnored
 	} else if targetMessage.HasFakeMXID() {
+		log.Debug().Msg("Target message for reaction has fake mxid")
 		return EventHandlingResultIgnored
 	}
 	emoji, emojiID := evt.GetReactionEmoji()
@@ -4184,7 +4330,7 @@ func (portal *Portal) handleRemoteReactionRemove(ctx context.Context, source *Us
 	if err != nil {
 		log.Err(err).Msg("Failed to get target reaction for removal")
 		return EventHandlingResultFailed.WithError(err)
-	} else if targetReaction == nil {
+	} else if targetReaction == nil || targetReaction.Room != portal.PortalKey {
 		log.Warn().Msg("Target reaction not found")
 		return EventHandlingResultIgnored
 	}
@@ -4222,7 +4368,7 @@ func (portal *Portal) handleRemoteMessageRemove(ctx context.Context, source *Use
 	if err != nil {
 		log.Err(err).Msg("Failed to get target message for removal")
 		return EventHandlingResultFailed.WithError(err)
-	} else if len(targetParts) == 0 {
+	} else if len(targetParts) == 0 || targetParts[0].Room != portal.PortalKey {
 		log.Debug().Msg("Target message not found")
 		return EventHandlingResultIgnored
 	}
@@ -4330,9 +4476,10 @@ func (portal *Portal) handleRemoteReadReceipt(ctx context.Context, source *UserL
 			log.Err(err).Str("last_target_id", string(lastTargetID)).
 				Msg("Failed to get last target message for read receipt")
 			return EventHandlingResultFailed.WithError(err)
-		} else if lastTarget == nil {
+		} else if lastTarget == nil || lastTarget.Room != portal.PortalKey {
 			log.Debug().Str("last_target_id", string(lastTargetID)).
 				Msg("Last target message not found")
+			lastTarget = nil
 		} else if lastTarget.HasFakeMXID() {
 			log.Debug().Str("last_target_id", string(lastTargetID)).
 				Msg("Last target message is fake")
@@ -4349,7 +4496,8 @@ func (portal *Portal) handleRemoteReadReceipt(ctx context.Context, source *UserL
 				log.Err(err).Str("target_id", string(targetID)).
 					Msg("Failed to get target message for read receipt")
 				return EventHandlingResultFailed.WithError(err)
-			} else if target != nil && !target.HasFakeMXID() && (lastTarget == nil || target.Timestamp.After(lastTarget.Timestamp)) {
+			} else if target != nil && !target.HasFakeMXID() && target.Room == portal.PortalKey &&
+				(lastTarget == nil || target.Timestamp.After(lastTarget.Timestamp)) {
 				lastTarget = target
 			}
 		}
@@ -4472,7 +4620,7 @@ func (portal *Portal) handleRemoteDeliveryReceipt(ctx context.Context, source *U
 		if err != nil {
 			log.Err(err).Str("target_id", string(target)).Msg("Failed to get target message for delivery receipt")
 			return EventHandlingResultFailed.WithError(err)
-		} else if len(targetParts) == 0 {
+		} else if len(targetParts) == 0 || targetParts[0].Room != portal.PortalKey {
 			continue
 		} else if _, sentByGhost := portal.Bridge.Matrix.ParseGhostMXID(targetParts[0].SenderMXID); sentByGhost {
 			continue
@@ -4634,6 +4782,14 @@ func (portal *Portal) handleRemoteChatDelete(ctx context.Context, source *UserLo
 			log.Err(err).Msg("Failed to fetch children to delete")
 			return EventHandlingResultFailed.WithError(err)
 		}
+		var hasOtherChildren bool
+		if evt.DeleteOnlyForMe() {
+			children = slices.DeleteFunc(children, func(child *Portal) bool {
+				isOther := child.Receiver != "" && child.Receiver != source.ID
+				hasOtherChildren = hasOtherChildren || isOther
+				return isOther
+			})
+		}
 		log.Debug().
 			Int("portal_count", len(children)).
 			Msg("Deleting child portals before remote chat delete")
@@ -4652,6 +4808,10 @@ func (portal *Portal) handleRemoteChatDelete(ctx context.Context, source *UserLo
 		}
 		wg.Wait()
 		log.Debug().Msg("Finished deleting child portals")
+		if hasOtherChildren {
+			log.Debug().Msg("Not deleting portal with children owned by other logins")
+			return EventHandlingResultSuccess
+		}
 	}
 	err := portal.Delete(ctx)
 	if err != nil {
@@ -5972,6 +6132,41 @@ func (portal *Portal) CreateMatrixRoom(ctx context.Context, source *UserLogin, i
 	}
 }
 
+func (portal *Portal) getDeterministicRoomID(ctx context.Context, source *UserLogin) id.RoomID {
+	roomID := portal.Bridge.Matrix.GenerateDeterministicRoomID(portal.PortalKey)
+	lookup, ok := portal.Bridge.Matrix.(MatrixConnectorWithExistingRoomLookup)
+	af, ok2 := source.Client.(AltPortalKeyFindingNetworkAPI)
+	if !ok || !ok2 {
+		return roomID
+	}
+	log := zerolog.Ctx(ctx)
+	alts, err := af.FindAltPortalKeys(ctx, portal.PortalKey)
+	if err != nil {
+		log.Err(err).Msg("Failed to get alt portal keys")
+		return roomID
+	} else if len(alts) == 0 {
+		return roomID
+	}
+	altRoomID, err := lookup.FindExistingDeterministicRoomID(ctx, append([]networkid.PortalKey{portal.PortalKey}, alts...))
+	if err != nil {
+		log.Err(err).Msg("Failed to find existing room for alt portal keys")
+		return roomID
+	} else if altRoomID == "" || altRoomID == roomID {
+		return roomID
+	} else if existing, err := portal.Bridge.GetPortalByMXID(ctx, altRoomID); err != nil {
+		log.Err(err).Msg("Failed to check if existing room is a portal")
+		return roomID
+	} else if existing != nil {
+		log.Warn().
+			Stringer("alt_room_id", altRoomID).
+			Object("alt_portal_key", existing.PortalKey).
+			Msg("Existing room with alternate portal key belongs to another portal")
+		return roomID
+	}
+	log.Debug().Stringer("alt_room_id", altRoomID).Msg("Found existing room with alternate portal key")
+	return altRoomID
+}
+
 func (portal *Portal) createMatrixRoomInLoop(ctx context.Context, source *UserLogin, info *ChatInfo, backfillBundle any, archiveIfOld bool) error {
 	cancellableCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -6036,7 +6231,7 @@ func (portal *Portal) createMatrixRoomInLoop(ctx context.Context, source *UserLo
 		Preset:             "private_chat",
 		IsDirect:           portal.RoomType == database.RoomTypeDM,
 		PowerLevelOverride: powerLevels,
-		BeeperLocalRoomID:  portal.Bridge.Matrix.GenerateDeterministicRoomID(portal.PortalKey),
+		BeeperLocalRoomID:  portal.getDeterministicRoomID(cancellableCtx, source),
 	}
 	autoJoinInvites := portal.Bridge.Matrix.GetCapabilities().AutoJoinInvites
 	if autoJoinInvites {

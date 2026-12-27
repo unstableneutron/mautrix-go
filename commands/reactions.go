@@ -15,6 +15,7 @@ import (
 
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/event/cmdschema"
 )
 
 const ReactionCommandsKey = "fi.mau.reaction_commands"
@@ -30,7 +31,7 @@ func (proc *Processor[MetaType]) ParseReaction(ctx context.Context, evt *event.E
 	if !ok {
 		return nil
 	}
-	evtID := content.RelatesTo.EventID
+	evtID := content.RelatesTo.GetAnnotationID()
 	if evtID == "" || !strings.HasPrefix(content.RelatesTo.Key, proc.ReactionCommandPrefix) {
 		return nil
 	}
@@ -78,7 +79,7 @@ func (proc *Processor[MetaType]) ParseReaction(ctx context.Context, evt *event.E
 	case string:
 		wrappedEvt = RawTextToEvent[MetaType](ctx, evt, typedCmd)
 	case map[string]any:
-		var input event.MSC4391BotCommandInput
+		var input cmdschema.Input
 		if marshaled, err := json.Marshal(typedCmd); err != nil {
 
 		} else if err = json.Unmarshal(marshaled, &input); err != nil {
@@ -118,9 +119,9 @@ func DeleteAllReactions(ctx context.Context, client *mautrix.Client, evt *event.
 	if relation == nil {
 		return
 	}
-	targetEvt := relation.GetReplyTo()
+	targetEvt := relation.GetAnnotationID()
 	if targetEvt == "" {
-		targetEvt = relation.GetAnnotationID()
+		targetEvt = relation.GetReplyTo()
 	}
 	if targetEvt == "" {
 		return

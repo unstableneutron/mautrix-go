@@ -93,9 +93,11 @@ type OlmMachine struct {
 
 	CrossSigningKeys    *CrossSigningKeysCache
 	crossSigningPubkeys *CrossSigningPublicKeysCache
+	crossSigningLock    sync.Mutex
 
-	crossSigningPubkeysFetched bool
-	ownDeviceKeysCache         atomic.Pointer[mautrix.DeviceKeys]
+	crossSigningPubkeysFetched    bool
+	ownCrossSigningPublishCounter atomic.Uint64
+	ownDeviceKeysCache            atomic.Pointer[mautrix.DeviceKeys]
 
 	DeleteOutboundKeysOnAck      bool
 	DontStoreOutboundKeys        bool
@@ -309,11 +311,14 @@ func (mach *OlmMachine) HandleDeviceLists(ctx context.Context, dl *mautrix.Devic
 }
 
 func (mach *OlmMachine) otkCountIsForCrossSigningKey(otkCount *mautrix.OTKCount) bool {
-	if mach.crossSigningPubkeys == nil || otkCount.UserID != mach.Client.UserID {
+	mach.crossSigningLock.Lock()
+	pubkeys := mach.crossSigningPubkeys
+	mach.crossSigningLock.Unlock()
+	if pubkeys == nil || otkCount.UserID != mach.Client.UserID {
 		return false
 	}
 	switch id.Ed25519(otkCount.DeviceID) {
-	case mach.crossSigningPubkeys.MasterKey, mach.crossSigningPubkeys.UserSigningKey, mach.crossSigningPubkeys.SelfSigningKey:
+	case pubkeys.MasterKey, pubkeys.UserSigningKey, pubkeys.SelfSigningKey:
 		return true
 	}
 	return false
@@ -613,6 +618,10 @@ func (mach *OlmMachine) GetOrFetchDeviceByKey(ctx context.Context, userID id.Use
 
 // SendEncryptedToDevice sends an Olm-encrypted event to the given user device.
 func (mach *OlmMachine) SendEncryptedToDevice(ctx context.Context, device *id.Device, evtType event.Type, content event.Content) error {
+	if _, err := mach.GetOwnCrossSigningPublicKeys(ctx); err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to get own cross-signing keys")
+	}
+
 	if err := mach.createOutboundSessions(ctx, map[id.UserID]map[id.DeviceID]*id.Device{
 		device.UserID: {
 			device.DeviceID: device,
@@ -622,7 +631,8 @@ func (mach *OlmMachine) SendEncryptedToDevice(ctx context.Context, device *id.De
 	}
 
 	mach.olmLock.Lock()
-	defer mach.olmLock.Unlock()
+	unlockOlm := exsync.SimpleOnceFunc(mach.olmLock.Unlock)
+	defer unlockOlm()
 
 	olmSess, err := mach.CryptoStore.GetLatestSession(ctx, device.IdentityKey)
 	if err != nil {
@@ -634,6 +644,8 @@ func (mach *OlmMachine) SendEncryptedToDevice(ctx context.Context, device *id.De
 
 	encrypted := mach.encryptOlmEvent(ctx, olmSess, device, evtType, content)
 	encryptedContent := &event.Content{Parsed: &encrypted}
+
+	unlockOlm()
 
 	mach.machOrContextLog(ctx).Debug().
 		Str("decrypted_type", evtType.Type).
@@ -696,7 +708,13 @@ func (mach *OlmMachine) storeGroupSessionInner(ctx context.Context, igs *Inbound
 	if err != nil && !errors.Is(err, ErrGroupSessionWithheld) {
 		return fmt.Errorf("failed to check for existing group session: %w", err)
 	} else if existing != nil {
-		if existing.Internal.FirstKnownIndex() <= igs.Internal.FirstKnownIndex() {
+		sameKey := existing.Internal.HasSameKey(igs.Internal)
+		existingMoreTrusted := (existing.Internal.IsVerified() || existing.KeySource.Int() > igs.KeySource.Int()) &&
+			!igs.Internal.IsVerified()
+		if existingMoreTrusted && !sameKey {
+			return fmt.Errorf("new session has different key than existing session, refusing to overwrite")
+		}
+		if existing.Internal.FirstKnownIndex() <= igs.Internal.FirstKnownIndex() && (existingMoreTrusted || sameKey) {
 			if existing.KeySource == id.KeySourceDirect || igs.KeySource != id.KeySourceDirect {
 				// The new session is no better than the existing one, don't do anything.
 				return nil
@@ -712,7 +730,7 @@ func (mach *OlmMachine) storeGroupSessionInner(ctx context.Context, igs *Inbound
 		}
 
 		// Use oldest received at time
-		if igs.ReceivedAt.After(existing.ReceivedAt) {
+		if igs.ReceivedAt.After(existing.ReceivedAt) && sameKey {
 			igs.ReceivedAt = existing.ReceivedAt
 		}
 	}

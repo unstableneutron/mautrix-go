@@ -23,6 +23,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/exerrors"
 	"go.mau.fi/util/exhttp"
+	"go.mau.fi/util/ptr"
 
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
@@ -100,6 +101,66 @@ type ProvLogin struct {
 
 	Ctx       context.Context
 	CancelCtx context.CancelFunc
+
+	createdAt    time.Time
+	activityLock sync.Mutex
+	lastActivity time.Time
+	openRequests int
+}
+
+// trackRequest marks a request for the login as open and returns a function that marks it as closed.
+func (login *ProvLogin) trackRequest() func() {
+	login.activityLock.Lock()
+	login.openRequests++
+	login.lastActivity = time.Now()
+	login.activityLock.Unlock()
+	return func() {
+		login.activityLock.Lock()
+		login.openRequests--
+		login.lastActivity = time.Now()
+		login.activityLock.Unlock()
+	}
+}
+
+// ActiveLogin describes a login process that hasn't finished yet.
+type ActiveLogin struct {
+	ID       string
+	UserMXID id.UserID
+	// CreatedAt is when the login process was created. Login processes time out 30 minutes after this.
+	CreatedAt time.Time
+	// LastActivity is when a request for the login process was last opened or closed.
+	LastActivity time.Time
+	// OpenRequests is the number of requests for the login process that are currently being handled,
+	// such as a display_and_wait step that is waiting for the user to scan a QR code.
+	// It counts HTTP requests, not step execution: a step keeps running after the client
+	// disconnects, so a login whose client is re-polling may briefly have no open requests.
+	OpenRequests int
+}
+
+// ActiveLogins returns the provisioning API login processes that haven't finished yet.
+// Logins started with the login bot command are not included.
+//
+// Login processes only exist in memory, so stopping the bridge loses them. Callers that control
+// the bridge lifecycle can use this to postpone a stop while a login is in progress.
+func (prov *ProvisioningAPI) ActiveLogins() []ActiveLogin {
+	prov.loginsLock.RLock()
+	defer prov.loginsLock.RUnlock()
+	active := make([]ActiveLogin, 0, len(prov.logins))
+	for _, login := range prov.logins {
+		if login.Ctx.Err() != nil {
+			continue
+		}
+		login.activityLock.Lock()
+		active = append(active, ActiveLogin{
+			ID:           login.ID,
+			UserMXID:     login.UserMXID,
+			CreatedAt:    login.createdAt,
+			LastActivity: login.lastActivity,
+			OpenRequests: login.openRequests,
+		})
+		login.activityLock.Unlock()
+	}
+	return active
 }
 
 const (
@@ -161,7 +222,7 @@ func (prov *ProvisioningAPI) PostLoginStart(w http.ResponseWriter, r *http.Reque
 	login, err := prov.net.CreateLogin(r.Context(), user, r.PathValue("flowID"))
 	if err != nil {
 		zerolog.Ctx(r.Context()).Err(err).Msg("Failed to create login process")
-		respondWithLoginError(w, err, "Internal error creating login process")
+		respondWithLoginError(r.Context(), w, err, "Internal error creating login process")
 		return
 	}
 	provLogin := newProvLogin(prov, user, login, clientCaps, overrideLogin, "")
@@ -191,7 +252,7 @@ func (prov *ProvisioningAPI) PostLoginChallenge(w http.ResponseWriter, r *http.R
 	process, err := challengeable.Challenge(r.Context())
 	if err != nil {
 		zerolog.Ctx(r.Context()).Err(err).Msg("Failed to create challenge process")
-		respondWithLoginError(w, err, "Internal error creating challenge process")
+		respondWithLoginError(r.Context(), w, err, "Internal error creating challenge process")
 		return
 	} else if process == nil {
 		ErrNoPendingChallenge.Write(w)
@@ -225,6 +286,7 @@ func (prov *ProvisioningAPI) findChallengeLoginLocked(loginID networkid.UserLogi
 }
 
 func (prov *ProvisioningAPI) respondWithExistingChallenge(w http.ResponseWriter, r *http.Request, login *ProvLogin) {
+	defer login.trackRequest()()
 	var wait chan struct{}
 	login.step.WithNonErroringLock(func(sm *stepManager) {
 		if sm.next == nil && sm.err == nil {
@@ -240,7 +302,7 @@ func (prov *ProvisioningAPI) respondWithExistingChallenge(w http.ResponseWriter,
 	}
 	nextStep, err := login.step.GetNext()
 	if err != nil {
-		respondWithLoginError(w, err, "Internal error in challenge process")
+		respondWithLoginError(r.Context(), w, err, "Internal error in challenge process")
 		return
 	}
 	zerolog.Ctx(r.Context()).Info().
@@ -259,6 +321,7 @@ func newProvLogin(
 	challengeFor networkid.UserLoginID,
 ) *ProvLogin {
 	loginID := xid.New().String()
+	now := time.Now()
 	ctx, cancel := context.WithTimeout(prov.br.Bridge.BackgroundCtx, loginTimeout)
 	ctx = user.Log.With().
 		Str("login_id", loginID).
@@ -272,6 +335,9 @@ func newProvLogin(
 		Ctx:                ctx,
 		CancelCtx:          cancel,
 
+		createdAt:    now,
+		lastActivity: now,
+
 		challengeFor: challengeFor,
 		// The HTTP over websocket proxy only allows JSON bodies, so the custom gzip format can't be used.
 		acceptsGzipResponse: !prov.br.Websocket,
@@ -283,6 +349,7 @@ func newProvLogin(
 }
 
 func (prov *ProvisioningAPI) startLogin(w http.ResponseWriter, r *http.Request, provLogin *ProvLogin) {
+	defer provLogin.trackRequest()()
 	loginID := provLogin.ID
 	clientCaps := provLogin.ClientCapabilities
 	ch := provLogin.step.wait
@@ -317,7 +384,7 @@ func (prov *ProvisioningAPI) startLogin(w http.ResponseWriter, r *http.Request, 
 	firstStep, err := provLogin.step.GetNext()
 	if err != nil {
 		zerolog.Ctx(r.Context()).Err(err).Msg("Failed to start login")
-		respondWithLoginError(w, err, "Internal error starting login")
+		respondWithLoginError(r.Context(), w, err, "Internal error starting login")
 		return
 	}
 	zerolog.Ctx(r.Context()).Info().
@@ -340,7 +407,7 @@ func (prov *ProvisioningAPI) getLogin(w http.ResponseWriter, r *http.Request, al
 		return login
 	} else if allowCompleted && login == nil && completedLogin != nil && completedLogin.userID == prov.GetUser(r).MXID {
 		if completedLogin.err != nil {
-			respondWithLoginError(w, completedLogin.err, "Internal error in login step")
+			respondWithLoginError(r.Context(), w, completedLogin.err, "Internal error in login step")
 			return nil
 		}
 		writeLoginStep(w, r, loginID, &bridgev2.LoginStep{
@@ -370,6 +437,7 @@ func (prov *ProvisioningAPI) PostLoginStep(w http.ResponseWriter, r *http.Reques
 	if login == nil {
 		return
 	}
+	defer login.trackRequest()()
 	txnID := r.URL.Query().Get("txn_id")
 	stepID := r.PathValue("stepID")
 	stepType := bridgev2.LoginStepType(r.PathValue("stepType"))
@@ -406,7 +474,7 @@ func (prov *ProvisioningAPI) PostLoginStep(w http.ResponseWriter, r *http.Reques
 	resp, err := prov.doLoginStep(r.Context(), login, stepType, stepID, txnID, params, rawParams)
 	if err != nil {
 		zerolog.Ctx(r.Context()).Err(err).Msg("Failed to complete login step")
-		respondWithLoginError(w, err, "Internal error in login step")
+		respondWithLoginError(r.Context(), w, err, "Internal error in login step")
 	} else {
 		writeLoginStep(w, r, login.ID, resp)
 	}
@@ -426,10 +494,11 @@ func (prov *ProvisioningAPI) PostLoginStepCancel(w http.ResponseWriter, r *http.
 	if login == nil {
 		return
 	}
+	defer login.trackRequest()()
 	nextStep, err := prov.cancelLoginStep(r.Context(), login, r.PathValue("stepID"), r.URL.Query().Get("txn_id"))
 	if err != nil {
 		zerolog.Ctx(r.Context()).Err(err).Msg("Failed to cancel login step")
-		respondWithLoginError(w, err, "Internal error cancelling login step")
+		respondWithLoginError(r.Context(), w, err, "Internal error cancelling login step")
 	} else {
 		writeLoginStep(w, r, login.ID, nextStep)
 	}
@@ -779,6 +848,7 @@ func (prov *ProvisioningAPI) executeStep(
 		prov.deleteLogin(login, &completedLoginData{userID: login.UserMXID, err: err}, true, err)
 		return
 	}
+	nextStep = ptr.Clone(nextStep)
 	nextStep.TxnID = LoginStepTxnIDPrefix + xid.New().String()
 	login.step.WithNonErroringLock(func(sm *stepManager) {
 		finishStep(sm, nextStep, login)

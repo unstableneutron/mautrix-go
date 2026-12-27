@@ -13,15 +13,15 @@ import (
 
 	"go.mau.fi/util/exslices"
 
-	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/event/extev"
 )
 
 type Parameter struct {
-	Key          string                         `json:"key"`
-	Schema       *ParameterSchema               `json:"schema"`
-	Optional     bool                           `json:"optional,omitzero"`
-	Description  *event.ExtensibleTextContainer `json:"description,omitzero"`
-	DefaultValue any                            `json:"fi.mau.default_value,omitzero"`
+	Key          string               `json:"key"`
+	Schema       *ParameterSchema     `json:"schema"`
+	Optional     bool                 `json:"optional,omitzero"`
+	Description  *extev.TextContainer `json:"description,omitzero"`
+	DefaultValue any                  `json:"static_default_value,omitzero"`
 }
 
 func (p *Parameter) Equals(other *Parameter) bool {
@@ -41,6 +41,7 @@ func (p *Parameter) Validate() error {
 	} else if p.Key == "" {
 		return fmt.Errorf("key is empty")
 	}
+	// TODO check that default value matches schema type
 	return p.Schema.Validate()
 }
 
@@ -108,12 +109,18 @@ type ParameterSchema struct {
 	Items      *ParameterSchema   `json:"items,omitzero"`     // Only for array
 	Variants   []*ParameterSchema `json:"variants,omitempty"` // Only for union
 	Value      any                `json:"value,omitzero"`     // Only for literal
+	Label      string             `json:"label,omitempty"`    // Optional label for enum variants (literals in unions)
 }
 
 func Literal(value any) *ParameterSchema {
+	return LabeledLiteral(value, "")
+}
+
+func LabeledLiteral(value any, label string) *ParameterSchema {
 	return &ParameterSchema{
 		SchemaType: SchemaTypeLiteral,
 		Value:      value,
+		Label:      label,
 	}
 }
 

@@ -159,6 +159,7 @@ func (br *Connector) Init(bridge *bridgev2.Bridge) {
 		event.EventSticker,
 		event.EventUnstablePollStart,
 		event.EventUnstablePollResponse,
+		event.EventMSC4391BotCommandInvocation,
 		event.EventReaction,
 		event.EventRedaction,
 		event.StateMember,
@@ -794,7 +795,7 @@ func (br *Connector) BatchSend(ctx context.Context, roomID id.RoomID, req *mautr
 			if intent != nil {
 				intent.AddDoublePuppetValueWithTS(&evt.Content, evt.Timestamp)
 			}
-			if evt.Type != event.EventEncrypted && evt.Type != event.EventReaction {
+			if evt.Type != event.EventEncrypted && (evt.Type != event.EventReaction || br.Config.Encryption.MSC4392) {
 				err = br.Crypto.Encrypt(ctx, roomID, evt.Type, &evt.Content)
 				if err != nil {
 					return nil, err

@@ -1517,10 +1517,11 @@ func (cli *Client) SendMessageEvent(ctx context.Context, roomID id.RoomID, event
 	if req.MeowEventID != "" {
 		queryParams["fi.mau.event_id"] = req.MeowEventID.String()
 	}
-	if req.UnstableDelay > 0 {
+	useStableDelay := req.UnstableDelay > 0 && cli.useStableDelayedEvents()
+	if req.UnstableDelay > 0 && !useStableDelay {
 		queryParams["org.matrix.msc4140.delay"] = strconv.FormatInt(req.UnstableDelay.Milliseconds(), 10)
 	}
-	if req.UnstableStickyDuration > 0 {
+	if req.UnstableStickyDuration > 0 && !useStableDelay {
 		queryParams["org.matrix.msc4354.sticky_duration_ms"] = strconv.FormatInt(req.UnstableStickyDuration.Milliseconds(), 10)
 	}
 
@@ -1540,9 +1541,45 @@ func (cli *Client) SendMessageEvent(ctx context.Context, roomID id.RoomID, event
 		}
 	}
 
+	if useStableDelay {
+		return cli.scheduleDelayedEvent(ctx, roomID, eventType, nil, txnID, contentJSON, req, queryParams)
+	}
+
 	urlData := ClientURLPath{"v3", "rooms", roomID, "send", eventType.String(), txnID}
 	urlPath := cli.BuildURLWithQuery(urlData, queryParams)
 	_, err = cli.MakeRequest(ctx, http.MethodPut, urlPath, contentJSON, &resp)
+	return
+}
+
+// useStableDelayedEvents returns whether delayed events should use the endpoints of the merged MSC4140,
+// rather than the query parameter of its earlier unstable version.
+func (cli *Client) useStableDelayedEvents() bool {
+	return cli.SpecVersions.Supports(FeatureStableDelayedEvents) || !cli.SpecVersions.Supports(FeatureUnstableDelayedEvents)
+}
+
+// scheduleDelayedEvent schedules an event with the delayed event endpoint of the merged MSC4140.
+func (cli *Client) scheduleDelayedEvent(
+	ctx context.Context,
+	roomID id.RoomID,
+	eventType event.Type,
+	stateKey *string,
+	txnID string,
+	contentJSON any,
+	req ReqSendEvent,
+	queryParams map[string]string,
+) (resp *RespSendEvent, err error) {
+	if txnID == "" {
+		txnID = cli.TxnID()
+	}
+	body := &ReqScheduleDelayedEvent{
+		DelayMS:                req.UnstableDelay.Milliseconds(),
+		StateKey:               stateKey,
+		Content:                contentJSON,
+		UnstableStickyDuration: req.UnstableStickyDuration.Milliseconds(),
+	}
+	urlData := ClientURLPath{"v3", "rooms", roomID, "delayed_event", eventType.String(), txnID}
+	urlPath := cli.BuildURLWithQuery(urlData, queryParams)
+	_, err = cli.MakeRequest(ctx, http.MethodPut, urlPath, body, &resp)
 	return
 }
 
@@ -1554,21 +1591,26 @@ func (cli *Client) SendStateEvent(ctx context.Context, roomID id.RoomID, eventTy
 		req = extra[0]
 	}
 
+	useStableDelay := req.UnstableDelay > 0 && cli.useStableDelayedEvents()
 	queryParams := map[string]string{}
 	if req.MeowEventID != "" {
 		queryParams["fi.mau.event_id"] = req.MeowEventID.String()
 	}
-	if req.TransactionID != "" {
+	if req.TransactionID != "" && !useStableDelay {
 		queryParams["fi.mau.transaction_id"] = req.TransactionID
 	}
-	if req.UnstableDelay > 0 {
+	if req.UnstableDelay > 0 && !useStableDelay {
 		queryParams["org.matrix.msc4140.delay"] = strconv.FormatInt(req.UnstableDelay.Milliseconds(), 10)
 	}
-	if req.UnstableStickyDuration > 0 {
+	if req.UnstableStickyDuration > 0 && !useStableDelay {
 		queryParams["org.matrix.msc4354.sticky_duration_ms"] = strconv.FormatInt(req.UnstableStickyDuration.Milliseconds(), 10)
 	}
 	if req.Timestamp > 0 {
 		queryParams["ts"] = strconv.FormatInt(req.Timestamp, 10)
+	}
+
+	if useStableDelay {
+		return cli.scheduleDelayedEvent(ctx, roomID, eventType, &stateKey, req.TransactionID, contentJSON, req, queryParams)
 	}
 
 	urlData := ClientURLPath{"v3", "rooms", roomID, "state", eventType.String(), stateKey}
@@ -1617,7 +1659,13 @@ func (cli *Client) DelayedEvents(ctx context.Context, req *ReqDelayedEvents) (re
 	return
 }
 
+// UpdateDelayedEvent restarts, sends or cancels a delayed event (MSC4140).
 func (cli *Client) UpdateDelayedEvent(ctx context.Context, req *ReqUpdateDelayedEvent) (resp *RespUpdateDelayedEvent, err error) {
+	if cli.useStableDelayedEvents() {
+		urlPath := cli.BuildClientURL("v1", "delayed_events", req.DelayID, req.Action)
+		_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, struct{}{}, &resp)
+		return
+	}
 	urlPath := cli.BuildClientURL("unstable", "org.matrix.msc4140", "delayed_events", req.DelayID)
 	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, req, &resp)
 	return
@@ -2672,40 +2720,53 @@ func (cli *Client) TurnServer(ctx context.Context) (resp *RespTurnServer, err er
 	return
 }
 
+// RTCTransports returns the MatrixRTC transports the homeserver supports, preferring the stable endpoint.
+// The response always has both Transports and RTCTransports filled, whichever endpoint was used.
 func (cli *Client) RTCTransports(ctx context.Context) (resp *RespRTCTransports, err error) {
 	var urlPath string
-	if cli.SpecVersions.Supports(FeatureUnstableMatrixRTC) {
-		urlPath = cli.BuildClientURL("unstable", "org.matrix.msc4143", "rtc", "transports")
-	} else if cli.SpecVersions.Supports(FeatureStableMatrixRTC) {
+	if cli.SpecVersions.Supports(FeatureStableMatrixRTC) {
 		urlPath = cli.BuildClientURL("v1", "rtc", "transports")
+	} else if cli.SpecVersions.Supports(FeatureUnstableMatrixRTC) {
+		urlPath = cli.BuildClientURL("unstable", "org.matrix.msc4143", "rtc", "transports")
 	} else {
 		return nil, fmt.Errorf("server does not advertise MatrixRTC support")
 	}
 	_, err = cli.MakeRequest(ctx, http.MethodGet, urlPath, nil, &resp)
+	if resp != nil {
+		if len(resp.Transports) == 0 {
+			resp.Transports = resp.RTCTransports
+		} else if len(resp.RTCTransports) == 0 {
+			resp.RTCTransports = resp.Transports
+		}
+	}
 	return
 }
 
+func (cli *Client) rtcLivekitURL(endpoint string) (string, error) {
+	if cli.SpecVersions.Supports(FeatureStableLivekitRTC) {
+		return cli.BuildClientURL("v1", "rtc", "livekit", endpoint), nil
+	} else if cli.SpecVersions.Supports(FeatureUnstableMatrixRTC) || cli.SpecVersions.Supports(FeatureStableMatrixRTC) {
+		return cli.BuildClientURL("unstable", "io.element.msc4195", "rtc", "livekit", endpoint), nil
+	}
+	return "", fmt.Errorf("server does not advertise MatrixRTC support")
+}
+
+// RTCLivekitGetToken gets a LiveKit token for a MatrixRTC slot (MSC4195), preferring the stable endpoint.
 func (cli *Client) RTCLivekitGetToken(ctx context.Context, req *ReqRTCLivekitGetToken) (resp *RespRTCLivekitGetToken, err error) {
-	var urlPath string
-	if cli.SpecVersions.Supports(FeatureUnstableMatrixRTC) {
-		urlPath = cli.BuildClientURL("unstable", "io.element.msc4195", "rtc", "livekit", "get_token")
-	} else if cli.SpecVersions.Supports(FeatureStableMatrixRTC) {
-		urlPath = cli.BuildClientURL("v1", "rtc", "livekit", "get_token")
-	} else {
-		return nil, fmt.Errorf("server does not advertise MatrixRTC support")
+	urlPath, err := cli.rtcLivekitURL("get_token")
+	if err != nil {
+		return nil, err
 	}
 	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, req, &resp)
 	return
 }
 
+// RTCLivekitDelegateDelayedLeave hands a delayed leave event to the homeserver to restart
+// while the member is connected to the SFU (MSC4195), preferring the stable endpoint.
 func (cli *Client) RTCLivekitDelegateDelayedLeave(ctx context.Context, req *ReqRTCLivekitDelegateDelayedLeave) (resp *RespRTCLivekitDelegateDelayedLeave, err error) {
-	var urlPath string
-	if cli.SpecVersions.Supports(FeatureUnstableMatrixRTC) {
-		urlPath = cli.BuildClientURL("unstable", "io.element.msc4195", "rtc", "livekit", "delegate_delayed_leave")
-	} else if cli.SpecVersions.Supports(FeatureStableMatrixRTC) {
-		urlPath = cli.BuildClientURL("v1", "rtc", "livekit", "delegate_delayed_leave")
-	} else {
-		return nil, fmt.Errorf("server does not advertise MatrixRTC support")
+	urlPath, err := cli.rtcLivekitURL("delegate_delayed_leave")
+	if err != nil {
+		return nil, err
 	}
 	_, err = cli.MakeRequest(ctx, http.MethodPost, urlPath, req, &resp)
 	return

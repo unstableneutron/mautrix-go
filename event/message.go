@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"maunium.net/go/mautrix/crypto/attachment"
+	"maunium.net/go/mautrix/event/cmdschema"
 	"maunium.net/go/mautrix/id"
 )
 
@@ -151,8 +152,10 @@ type MessageEventContent struct {
 	MSC1767Audio *MSC1767Audio `json:"org.matrix.msc1767.audio,omitzero"`
 	MSC3245Voice *MSC3245Voice `json:"org.matrix.msc3245.voice,omitzero"`
 
-	MSC4391BotCommand *MSC4391BotCommandInput `json:"org.matrix.msc4391.command,omitzero"`
-	MSC4553Forwarded  *MSC4553Forwarded       `json:"org.matrix.msc4553.forwarded,omitzero"`
+	MSC4391BotCommand  *cmdschema.Input  `json:"org.matrix.msc4391.command,omitzero"`
+	MSC4553Forwarded   *MSC4553Forwarded `json:"org.matrix.msc4553.forwarded,omitzero"`
+	MSC4604Buttons     ButtonList        `json:"com.beeper.msc4604.buttons,omitzero"`
+	MSC4604ButtonPress *ButtonPress      `json:"com.beeper.msc4604.button_press,omitzero"`
 }
 
 func (content *MessageEventContent) GetCapMsgType() CapabilityMsgType {
@@ -305,13 +308,6 @@ func (m *Mentions) Merge(other *Mentions) *Mentions {
 		Room:    m.Room || other.Room,
 	}
 }
-
-type MSC4391BotCommandInputCustom[T any] struct {
-	Command   string `json:"command"`
-	Arguments T      `json:"arguments,omitempty"`
-}
-
-type MSC4391BotCommandInput = MSC4391BotCommandInputCustom[jsontext.Value]
 
 type EncryptedFileInfo struct {
 	attachment.EncryptedFile

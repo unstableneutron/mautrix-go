@@ -10,22 +10,22 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
-	"reflect"
 	"slices"
 
 	"go.mau.fi/util/exsync"
 	"go.mau.fi/util/ptr"
 
-	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/event/extev"
 	"maunium.net/go/mautrix/id"
 )
 
 type EventContent struct {
-	Command     string                         `json:"command"`
-	Aliases     []string                       `json:"aliases,omitempty"`
-	Parameters  []*Parameter                   `json:"parameters,omitempty"`
-	Description *event.ExtensibleTextContainer `json:"description,omitzero"`
-	TailParam   string                         `json:"fi.mau.tail_parameter,omitempty"`
+	Command        string               `json:"command"`
+	Aliases        []string             `json:"aliases,omitempty"`
+	Parameters     []*Parameter         `json:"parameters,omitempty"`
+	Description    *extev.TextContainer `json:"description,omitzero"`
+	HideInvocation bool                 `json:"hide_invocation,omitzero"`
+	TailParam      string               `json:"fi.mau.tail_parameter,omitempty"`
 }
 
 func (ec *EventContent) Validate() error {
@@ -71,8 +71,4 @@ func (ec *EventContent) Equals(other *EventContent) bool {
 		slices.EqualFunc(ec.Parameters, other.Parameters, (*Parameter).Equals) &&
 		ec.Description.Equals(other.Description) &&
 		ec.TailParam == other.TailParam
-}
-
-func init() {
-	event.TypeMap[event.StateMSC4391BotCommand] = reflect.TypeFor[EventContent]()
 }
